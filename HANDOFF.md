@@ -1223,6 +1223,6 @@ heldout4 的追問也找到一個這一輪新加的錯：追問如果剛好用�
   - 驗證：21 組 Release 快速單元測試 **`135/135` 通過（2 skipped，0 失敗）**、`IdiomTests/testEngineRouting` **`99.90%` (2/2000 誤差，0 失敗)**；8-shard 離線重播 (`tapes25`) **0 題被固定世界知識攔截**（僅「一年有幾天」走確定性日曆工具），62 題已快取上網考題由基準 `55/62` 提升至 **`61/62 (98.4%)`**（原失敗 7 題全數修正）。
 - **開源模型無字數上限、背景持續寫完與完成通知（`LlamaRunner`、`LocalBrain`、`BackgroundWork`、`ChatViewModel`、`Info.plist`）**：
   - 拿掉 `maxTokens` 固定字數／句數截斷（改為 `maxTokens: Int? = nil`，寫到模型自然結束為止，並移除系統提示的 200 字上限與三點精簡截斷）。
-  - 退到背景／鎖螢幕不再停擺等回前景：透過 `use_mmap = true`、`use_extra_bufts = false` 自動從 GPU 無縫接手背景 CPU 繼續生成（切回前景再切回 GPU），並在背景生成完成時直接寫入訊息。
+  - 退到背景／鎖螢幕不再停擺等回前景：透過 `load_mode = LLAMA_LOAD_MODE_MMAP`、`use_extra_bufts = false` 自動從 GPU 無縫接手背景 CPU 繼續生成（切回前景再切回 GPU），並在背景生成完成時直接寫入訊息。
   - 移除 `BGContinuedProcessingTask` 與 `processing` 背景模式造成的系統即時進度彈窗；僅透過無聲背景音訊完成運算後發送**一則** `UNUserNotificationCenter` 完成通知（`ninesun.reply.done`）。
 

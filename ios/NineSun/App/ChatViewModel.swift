@@ -808,6 +808,7 @@ final class ChatViewModel: ObservableObject {
             // tokens 設成空的，泡泡才會出現 👍／👎；query 記下問題，回饋時知道是哪一類問題
             var turn = ChatTurn(role: .echo, text: book.enforce(text), source: .knowledge, card: r.card, tokens: [])
             turn.query = q
+            let finalTurn = turn
             let didHint = hinted
             await MainActor.run {
                 if didHint { self.aiHintShown = true }
@@ -815,7 +816,7 @@ final class ChatViewModel: ObservableObject {
                 self.saveFile(Notebook.shared.state, Self.notebookURL)
                 // 答案一段一段打出來，比一下子跳出一大段順
                 self.streaming = ""
-                self.play(text: turn.text, final: turn) { work.end() }
+                self.play(text: finalTurn.text, final: finalTurn) { work.end() }
             }
         }
     }

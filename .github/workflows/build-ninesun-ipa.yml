@@ -86,7 +86,7 @@ jobs:
           otool -L Payload/NineSun.app/NineSun | grep -i llama
           mkdir -p ../dist
           zip -qry ../dist/NineSun.ipa Payload
-          git -C .. archive --format=zip --prefix=NineSun-source/ HEAD -- . ':!ai/corpus/out' -o "$GITHUB_WORKSPACE/dist/NineSun-source.zip"
+          git -C .. archive --format=zip --prefix=NineSun-source/ -o "$GITHUB_WORKSPACE/dist/NineSun-source.zip" HEAD -- . ':!ai/corpus/out'
           ls -lh ../dist
 
       - uses: actions/upload-artifact@v4

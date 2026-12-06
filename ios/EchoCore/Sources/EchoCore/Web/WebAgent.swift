@@ -406,10 +406,15 @@ public enum WebAgent {
             }
         }
         if hits.isEmpty && lead == nil {
-            // 救援查詢：搜尋引擎暫時沒給結果或被擋時，改用官方維基百科純文字摘要 API 補查（不會抓頁尾雜訊）
+            // 救援查詢：搜尋引擎暫時沒給結果或被擋時，改用官方維基百科純文字摘要 API 補查（只限「是什麼／定義」題，避免「發燒怎麼辦」「怎麼煮白飯」被同名詞條劫持）
             if !fortune {
                 let wt = WebSearch.wikiTerm(question)
-                if zh, let wb = await within(5, { await WebSearch.wikiBrief(plan.core, L, work: briefWork) }) ?? nil,
+                let allowWikiDefine: Bool = {
+                    if let fr { if case .definition = fr.want { return true }; return false }
+                    return plan.kind == .define
+                }()
+                if zh, allowWikiDefine,
+                   let wb = await within(5, { await WebSearch.wikiBrief(plan.core, L, work: briefWork) }) ?? nil,
                    let direct = WikiAnswer.define(subject: plan.core, brief: wb) {
                     var r = Result(text: direct.text, card: nil, found: true, engines: ["wikibrief-rescue": 1])
                     r.answered = true; r.confident = true; r.evidence = direct.evidence
@@ -987,6 +992,16 @@ public enum WebAgent {
         }
         if trustedHosts.isEmpty && !strat.trusted.isEmpty { gaps.append("這次沒有查到官方或專業機構的資料") }
         if !gaps.isEmpty && confidence.hasPrefix("高") { confidence = "中（" + gaps.joined(separator: "；") + "）" }
+
+        if answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && sections.isEmpty && fortuneBlock.isEmpty {
+            if let fb = ranked.first(where: { !Think.looksLikeNoise($0.text) && !Synthesize.isMeta($0.text) }) {
+                answer = zh ? Cite.whole(fb.text, host: fb.host) : WebSearch.clip(fb.text, 240) + "（\(fb.host)）"
+            }
+            if answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                answer = zh ? "我在網路上沒找到直接回答「\(plan.keywords)」的可靠資料，可以換個說法或講得更具體一點，我再查一次。" : Loc.s("webFail", L, plan.keywords)
+                solved = (answer, false)
+            }
+        }
 
         // 自我升級：記下這次哪些網站真的有用、第一輪有沒有答到（只記數字，不記答案）
         if let k = tuneKind {

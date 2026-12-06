@@ -86,7 +86,7 @@ jobs:
           otool -L Payload/NineSun.app/NineSun | grep -i llama
           mkdir -p ../dist
           zip -qry ../dist/NineSun.ipa Payload
-          git -C .. archive --format=zip --prefix=NineSun-source/ HEAD -o "$GITHUB_WORKSPACE/dist/NineSun-source.zip"
+          git -C .. archive --format=zip --prefix=NineSun-source/ HEAD -- . ':!ai/corpus/out' -o "$GITHUB_WORKSPACE/dist/NineSun-source.zip"
           ls -lh ../dist
 
       - uses: actions/upload-artifact@v4
@@ -95,6 +95,22 @@ jobs:
           path: |
             dist/NineSun.ipa
             dist/NineSun-source.zip
+
+      - name: Publish release
+        if: contains(github.event.head_commit.message, '[ipa]') || github.event_name == 'workflow_dispatch'
+        continue-on-error: true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ninesun-build-${{ github.run_number }}
+          name: NineSun build ${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          prerelease: true
+          files: |
+            dist/NineSun.ipa
+            dist/NineSun-source.zip
+          body: |
+            NineSun 未簽名 IPA 與完整原始碼（NineSun-source.zip）。
+            用 Sideloadly / AltStore / TrollStore 自行簽名安裝。
 
       # 只在要出 IPA 時才發佈（commit 訊息裡有 [ipa]，或在 Actions 頁面手動執行）；平常只跑測試、確認能編譯
       # 發佈成 release 有時會被 GitHub 擋（403）：IPA 與源碼包另外放到分支 ninesun-ipa/build-N，
@@ -115,19 +131,3 @@ jobs:
           done
           echo "IPA 下載：https://github.com/${GITHUB_REPOSITORY}/raw/ninesun-ipa/build-${{ github.run_number }}/NineSun.ipa"
           echo "源碼下載：https://github.com/${GITHUB_REPOSITORY}/raw/ninesun-ipa/build-${{ github.run_number }}/NineSun-source.zip"
-
-      - name: Publish release
-        if: contains(github.event.head_commit.message, '[ipa]') || github.event_name == 'workflow_dispatch'
-        continue-on-error: true
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ninesun-build-${{ github.run_number }}
-          name: NineSun build ${{ github.run_number }}
-          target_commitish: ${{ github.sha }}
-          prerelease: true
-          files: |
-            dist/NineSun.ipa
-            dist/NineSun-source.zip
-          body: |
-            NineSun 未簽名 IPA 與完整原始碼（NineSun-source.zip）。
-            用 Sideloadly / AltStore / TrollStore 自行簽名安裝。

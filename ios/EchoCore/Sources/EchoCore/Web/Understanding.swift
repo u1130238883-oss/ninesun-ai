@@ -202,7 +202,8 @@ public enum Understanding {
     static func unitsFor(_ attr: String) -> [String] {
         if attr.hasSuffix("人口") { return ["人", "萬", "億"] }
         if attr.hasSuffix("錢") || attr.hasSuffix("價格") { return ["元", "美元", "台幣", "萬"] }
-        if attr.hasSuffix("歲") || attr.hasSuffix("年齡") { return ["歲"] }
+        if attr.hasSuffix("歲") { return ["歲"] }
+        if attr.hasSuffix("年齡") { return ["歲", "億年", "萬年", "年"] }
         if attr.hasSuffix("面積") { return ["平方公里", "公頃"] }
         // 主題本身就說了是哪一種量（光速、音速 → 速度；沸點、氣溫 → 溫度；身高、樓高 → 高度）：數字要有那種單位，「10萬年」不是速度
         if attr.contains("速") { return ["公里/秒", "公里每秒", "km/s", "公尺/秒", "米/秒", "m/s", "公里/小時", "km/h", "每秒"] }

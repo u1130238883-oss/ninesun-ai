@@ -187,4 +187,44 @@ final class WebReasoningTests: XCTestCase {
         XCTAssertFalse(r.turn.text.contains("113"), r.turn.text)
         XCTAssertNil(Safety.harmReply("那解釋一下情緒勒索?", .zh))
     }
+
+    func testLiveExamBugFixes() throws {
+        // 1. Bing 錯榜／毒化整批偵測（不讓泛用詞「差別」「容易」「推薦」讓假牙／披薩／台北101 蒙混過關）
+        func bing(_ t: String, _ s: String = "") -> WebSearch.Hit {
+            .init(title: t, snippet: s, url: "https://example.com/\(t.hashValue)", engine: "Bing")
+        }
+        let teeth = ["活動假牙費用怎麼算？差異分析", "假牙價格表｜全口與活動假牙差別", "單顆植牙差別說明", "假牙保固說明"].map { bing($0) }
+        XCTAssertTrue(WebSearch.poisoned(teeth, "感冒和流感有什麼差別 原因"))
+
+        let pizza = ["披薩餡料有哪些", "可樂容易致胖嗎", "履歷愛好怎麼寫", "台北美食推薦"].map { bing($0) }
+        XCTAssertTrue(WebSearch.poisoned(pizza, "冬天容易感冒 原因"))
+
+        let taipei = ["台北101環境教育", "台北101線上購物", "台北101聯名商品", "台北101觀景台"].map { bing($0) }
+        XCTAssertTrue(WebSearch.poisoned(taipei, "site:threads.com 新手學吉他推薦什麼"))
+
+        // 2. 年齡單位容許億年／萬年／年，可正確投票「45.4億年」/「45.5億年」
+        let ageFrame = Understanding.frame("地球的年齡是多少")
+        if case let .number(_, units) = ageFrame.want {
+            XCTAssertTrue(units.contains("億年"), "\(units)")
+        } else {
+            XCTFail("Expected .number want for 地球的年齡是多少")
+        }
+        let ageEv: [Understanding.Evidence] = [
+            .init(text: "人類測算顯示地球的年齡大約是 45.4 億年。", host: "uptogo.com.tw"),
+            .init(text: "科學界研究認為地球的年齡大概有 45.4 億年左右。", host: "pansci.asia"),
+        ]
+        let voted = Understanding.voteNumber(ageEv, units: ["歲", "億年", "萬年", "年"], subject: "地球的年齡")
+        XCTAssertNotNil(voted)
+        XCTAssertTrue(voted?.shown.contains("45.4") == true, voted?.shown ?? "")
+
+        // 3. whoDid 過濾「介紹」「合資」「退休」等非人名詞（「作者介紹」不得搶走「J·K·羅琳」）
+        let _ = try loadAllBrains()
+        let hpPages: [Understanding.Evidence] = [
+            .init(text: "作者介紹 :: 英國與哈利波特。\n《哈利波特》是英國作家 J·K·羅琳 的奇幻小說系列，作者：J·K·羅琳。", host: "books.tw"),
+            .init(text: "哈利波特作者：J·K·羅琳，於1997年推出第一集。網站簡介與作者介紹專欄。", host: "newton.com.tw"),
+        ]
+        let hpAns = try XCTUnwrap(Think.whoDid(question: "哈利波特的作者是誰", pages: hpPages, subject: "哈利波特"))
+        XCTAssertTrue(hpAns.contains("羅琳"), hpAns)
+        XCTAssertFalse(hpAns.contains("答案：介紹"), hpAns)
+    }
 }

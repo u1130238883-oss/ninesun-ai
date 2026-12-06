@@ -73,9 +73,15 @@ public enum WebSearch {
         return withoutWiki(await liveSearch(q, lang: L, news: news, light: light))
     }
 
-    /// 這批結果有幾筆跟查詢有關（標題、摘要裡有查詢的雙字詞；簡體先轉繁體）
+    /// 這批結果有幾筆跟查詢有關（標題、摘要裡有查詢的雙字詞；簡體先轉繁體，先去掉 site: 與泛用問句詞）
     static func relevant(_ hits: [Hit], _ q: String) -> Int {
-        let g = Think.grams(q.components(separatedBy: " (site:").first ?? q).filter { !$0.contains(where: { $0.isASCII && !$0.isLetter && !$0.isNumber }) }
+        var core = q.components(separatedBy: " (site:").first ?? q
+        core = core.replacingOccurrences(of: #"site:\S+"#, with: " ", options: .regularExpression)
+        for w in ["注意事項", "有哪些", "是什麼", "為什麼", "怎麼辦", "怎麼做", "原因", "差別", "方法", "步驟", "做法", "簡介", "介紹", "列表", "推薦", "比較", "最新", "治療", "症狀", "飲食", "容易", "影響", "評價"] {
+            core = core.replacingOccurrences(of: w, with: " ")
+        }
+        core = core.trimmingCharacters(in: .whitespacesAndNewlines)
+        let g = Think.grams(core.count >= 2 ? core : q).filter { !$0.contains(where: { $0.isASCII && !$0.isLetter && !$0.isNumber }) }
         guard !g.isEmpty else { return hits.count }
         return hits.filter { h in
             let t = Think.canonText(WebStrategy.toTraditional(h.title + " " + h.snippet)).lowercased()
@@ -95,7 +101,7 @@ public enum WebSearch {
             var a = await dd
             if relevant(a + d, q) < 3 {
                 let bing = await soon(4, [], { await bingRSS(q, L) })
-                if !poisoned(bing, q) { a += bing }
+                if !poisoned(bing, q) { a += bing.filter { relevant([$0], q) > 0 } }
             }
             let b: [Hit] = a.count + d.count < 3 ? await soon(3, [], { await yahoo(q, L) }) : []
             let c: [Hit] = a.count + b.count + d.count < 3 ? await soon(3, [], { await ddgLite(q, L) }) : []
@@ -133,8 +139,11 @@ public enum WebSearch {
             while waiting > 0, let r = await g.next() {
                 let (name, l) = r
                 if name.hasPrefix("_") {
-                    let have = got.values.reduce(0) { $0 + $1.count }
-                    // 2.5 秒時已經有 6 筆以上、4 秒時有任何結果，就先用手上的
+                    let have = got.reduce(0) { sum, kv in
+                        if kv.key == "news" { return sum + kv.value.count }
+                        return sum + (poisoned(kv.value, q) ? 0 : relevant(kv.value, q))
+                    }
+                    // 2.5 秒時已經有 6 筆以上相關結果、4 秒時有任何相關結果，就先用手上的
                     if have >= (name == "_soft" ? 6 : 1) { break }
                     continue
                 }
@@ -143,9 +152,17 @@ public enum WebSearch {
             }
             g.cancelAll()
         }
-        // 跟查詢無關的整批結果不要（新聞不算：標題常常不重複查詢的字）
+        // 跟查詢無關的整批結果不要（新聞不算：標題常常不重複查詢的字），Bing 單筆不相關的也濾掉
         let lists: [(String, [Hit])] = ["news", "duckduckgo", "baidu", "ddg-lite", "brave", "mojeek", "yahoo", "google", "bing", "bing-web"]
-            .map { ($0, got[$0] ?? []) }.map { ($0.0, $0.0 != "news" && poisoned($0.1, q) ? [] : $0.1) }
+            .map { name -> (String, [Hit]) in
+                let raw = got[name] ?? []
+                if name == "news" { return (name, raw) }
+                if poisoned(raw, q) { return (name, []) }
+                if name == "bing" || name == "bing-web" {
+                    return (name, raw.filter { relevant([$0], q) > 0 })
+                }
+                return (name, raw)
+            }
         var engines: [String: Int] = [:]
         var hits: [Hit] = []
         var seen = Set<String>()

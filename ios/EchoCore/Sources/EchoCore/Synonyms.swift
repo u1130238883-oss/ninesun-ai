@@ -89,8 +89,8 @@ public enum Synonyms {
     }
 
     static func comparesThings(_ t: String, _ a: String, _ b: String) -> Bool {
-        !same(a, b) && t.range(of: "不同|差別|差異|區別|比較", options: .regularExpression) != nil
-            && t.range(of: "意思|同義|近義|一樣|相同|意義|詞", options: .regularExpression) == nil
+        !same(a, b) && t.range(of: "不同|不一樣|差別|差異|區別|比較", options: .regularExpression) != nil
+            && t.range(of: "意思|同義|近義|(?<![不沒])一樣|相同|意義|詞", options: .regularExpression) == nil
     }
 
     public static func parse(_ raw: String) -> Ask? {

@@ -49,6 +49,7 @@ final class LlamaRunner {
         _ = Self.backendOnce
         var mp = llama_model_default_params()
         mp.n_gpu_layers = gpu ? 999 : 0
+        mp.use_mmap = true
         // 用 CPU 時（切到背景）不要把權重另外複製一份重新排列：5 GB 的模型會多吃 5 GB 記憶體，背景的 App 很容易被系統關掉
         if !gpu { mp.use_extra_bufts = false }
         guard let m = llama_model_load_from_file(path, mp) else { throw Failure.load((path as NSString).lastPathComponent) }
@@ -123,15 +124,16 @@ final class LlamaRunner {
     }
 
     /// 接著 prompt 往下寫。onText 每多出完整的幾個字就回呼一次（中文一個字可能拆成好幾個 token，湊完整才給）；
-    /// stop 裡的任何一個出現就停；shouldStop 回傳 true 就中斷（使用者取消、記憶體警告）。
-    /// grace：寫到 maxTokens 時一句話還沒講完，最多再多寫這麼多個 token，把這一句講完再停（不要停在半句）。
-    func generate(prompt: String, maxTokens: Int = 700, grace: Int = 0, temperature: Float = 0.7, topP: Float = 0.8, topK: Int32 = 20,
+    /// stop 裡的任何一個出現就停；shouldStop 回傳 true 就中斷（使用者取消、記憶體警告或切換前後景運算）。
+    /// maxTokens 為 nil 時不設人為字數上限，直到模型自然結束（EOG／stop）或接近脈絡視窗為止。
+    func generate(prompt: String, maxTokens: Int? = nil, grace: Int = 0, temperature: Float = 0.7, topP: Float = 0.8, topK: Int32 = 20,
                   repeatPenalty: Float = 1.05, stop: [String] = [], seed: UInt32 = 0,
                   shouldStop: () -> Bool = { false }, onText: (String) -> Void = { _ in }) throws -> Result {
         let started = Date()
         var tokens = try tokenize(prompt)
-        // 太長：留下開頭（系統指示）和最後面（問題），中間的資料截掉
-        let room = contextSize - maxTokens - 8
+        // 太長：留下開頭（系統指示）和最後面（問題／已寫部分），中間的資料截掉，並預留充足的生成空間
+        let reserve = maxTokens.map { min(contextSize / 2, $0) + 8 } ?? max(256, contextSize / 4)
+        let room = contextSize - reserve
         if tokens.count > room, room > 256 {
             let head = room / 3
             tokens = Array(tokens.prefix(head)) + Array(tokens.suffix(room - head))
@@ -148,6 +150,10 @@ final class LlamaRunner {
         cached = []
         var i = keep
         while i < tokens.count {
+            if shouldStop() {
+                return Result(text: "", promptTokens: promptTokens, tokens: 0,
+                              seconds: Date().timeIntervalSince(started), interrupted: true, cut: false)
+            }
             let n = min(batchSize, tokens.count - i)
             let rc = tokens.withUnsafeMutableBufferPointer { b in llama_decode(ctx, llama_batch_get_one(b.baseAddress! + i, Int32(n))) }
             if rc != 0 { cached = []; llama_memory_clear(mem, true); throw Failure.decode(rc) }
@@ -173,10 +179,11 @@ final class LlamaRunner {
         var produced = 0
         var interrupted = false
         var ended = false   // 模型自己寫完了（結束記號或對話結束的字）
-        while produced < maxTokens + grace {
+        let limit = maxTokens.map { $0 + grace } ?? Int.max
+        while produced < limit {
             if shouldStop() { interrupted = true; break }
-            // 到了上限：這一句剛好講完就停；還在半句就再寫幾個字把它講完
-            if produced >= maxTokens, bytes.isEmpty, Self.sentenceDone(text) { break }
+            // 有設定字數上限時：這一句剛好講完就停；還在半句就再寫幾個字把它講完
+            if let maxTokens, produced >= maxTokens, bytes.isEmpty, Self.sentenceDone(text) { break }
             var t = llama_sampler_sample(chain, ctx, -1)
             if llama_vocab_is_eog(vocab, t) { ended = true; break }
             produced += 1

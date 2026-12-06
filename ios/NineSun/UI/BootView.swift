@@ -52,7 +52,7 @@ struct BootView: View {
                         .padding()
                 }
                 Spacer()
-                Text("ON-DEVICE AI · NO NETWORK")
+                Text("NEURAL THINKER · LIVE WEB")
                     .font(Theme.hud(10))
                     .foregroundColor(Theme.dim)
                     .padding(.bottom, 10)

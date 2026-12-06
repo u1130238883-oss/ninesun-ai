@@ -38,6 +38,8 @@ final class WebTapeTests: XCTestCase {
                                   metaJSON: Data(contentsOf: res.appendingPathComponent("reader.json")))
         Intent.shared = try? Intent(weights: Data(contentsOf: res.appendingPathComponent("intent.bin")),
                                     metaJSON: Data(contentsOf: res.appendingPathComponent("intent.json")))
+        ThinkerNet.shared = try? ThinkerNet(weights: Data(contentsOf: res.appendingPathComponent("thinker.bin")),
+                                            metaJSON: Data(contentsOf: res.appendingPathComponent("thinker.json")))
         WebTape.shared = tape
         defer { WebTape.shared = nil }
         var out = ""
@@ -61,7 +63,7 @@ final class WebTapeTests: XCTestCase {
             if let jp = ProcessInfo.processInfo.environment["NINESUN_TAPE_JSONL"] {
                 let row: [String: Any] = ["q": q, "text": WebAgent.plain(w.text), "evidence": w.evidence, "answered": w.answered, "confident": w.confident,
                                           "found": w.found, "want": w.want ?? "", "asis": WebAgent.showAsIs(w)]
-                if let d = try? JSONSerialization.data(withJSONObject: row, options: [.sortedKeys]), let h = FileHandle(forWritingAtPath: jp) ?? { FileManager.default.createFile(atPath: jp, contents: nil); return FileHandle(forWritingAtPath: jp) }() {
+                if let d = try? JSONSerialization.data(withJSONObject: row, options: [.sortedKeys]), let h = FileHandle(forWritingAtPath: jp) ?? { _ = FileManager.default.createFile(atPath: jp, contents: nil); return FileHandle(forWritingAtPath: jp) }() {
                     h.seekToEndOfFile(); h.write(d); h.write("\n".data(using: .utf8)!); h.closeFile()
                 }
             }

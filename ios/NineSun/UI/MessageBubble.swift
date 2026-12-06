@@ -92,7 +92,7 @@ struct MessageBubble: View {
         switch turn.source {
         case .grounded: return (T("命理核 ✓", "ENGINE ✓", "MOTOR ✓", "MOTORE ✓"), Theme.hazard, Theme.ink)
         case .corrected: return (T("引擎校正", "CORRECTED", "CORREGIDO", "CORRETTO"), Theme.orange, Theme.ink)
-        case .knowledge: return (T("資料庫", "LIBRARY", "BIBLIOTECA", "BIBLIOTECA"), Theme.signal, Theme.ink)
+        case .knowledge: return (T("知識／詞庫", "LEXICON", "LÉXICO", "LESSICO"), Theme.signal, Theme.ink)
         case .rule: return (T("規則", "RULE", "REGLA", "REGOLA"), Theme.neonPink, Theme.ink)
         case .reader: return (T("十二宮解讀", "NINE·TWELVE", "NUEVE·DOCE", "NOVE·DODICI"), Theme.hazard, Theme.ink)
         case .tool: return ("SYS", Theme.panelHi, Theme.paper)

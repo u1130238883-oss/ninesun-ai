@@ -1,60 +1,46 @@
 import AVFoundation
-import BackgroundTasks
 import UIKit
+import UserNotifications
 
-/// 大腦寫回答寫到一半，使用者切到別的 App、設定或鎖螢幕：跟系統要時間，讓回答在背景寫完。
-/// - 一般的背景時間（beginBackgroundTask，大約 30 秒）
-/// - iOS 26 起再加「繼續處理」的工作（BGContinuedProcessingTask）：系統會顯示進度，寫多久都可以
-/// 背景不能用 GPU：LocalBrain 會停在寫到的地方，回到前景再接著寫（這裡只是讓 App 在背景不被關掉）。
+/// 回答寫到一半時使用者切到別的 App 或鎖螢幕：透過背景音訊保持執行並把完整回答寫完，寫完後送出單一通知（不顯示系統進度彈窗）。
 final class BackgroundWork {
-    static let identifier = "com.ninesun.app.brain-answer"
-
-    /// 寫回答時放一段無聲的音訊：系統會讓還在播音訊的 App 在背景繼續跑，大腦才寫得完
-    /// （只靠背景時間只有 30 秒，換成 CPU 重讀 5 GB 的模型都不夠）。和別的 App 的聲音混在一起，不會打斷音樂
+    private static let replyNotificationID = "ninesun.reply.done"
     private static let silence = SilentAudio()
-
-    /// 正在寫的那一則（同時只有一則）
     private static var current: BackgroundWork?
-    private static var registered = false
 
     private var taskID: UIBackgroundTaskIdentifier = .invalid
-    private var continued: AnyObject?
-    private var written = 0
     private var ended = false
 
-    /// App 一打開就叫：記住 App 在前景還是背景
+    /// App 啟動時註冊前景／背景狀態監聽
     static func setUp() {
         let nc = NotificationCenter.default
-        nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { _ in
-            LocalBrain.shared.setBackground(true)
-        }
-        nc.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { _ in
-            LocalBrain.shared.setBackground(false)
-        }
-        // 要離開畫面了（切 App、回主畫面、鎖螢幕）：還在寫的話，請系統讓它繼續
         nc.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { _ in
-            current?.askToContinue()
+            LocalBrain.shared.setRunState(.inactive)
         }
+        nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { _ in
+            LocalBrain.shared.setRunState(.background)
+        }
+        nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
+            LocalBrain.shared.setRunState(.active)
+        }
+        LocalBrain.shared.setRunState(UIApplication.shared.applicationState == .active ? .active : .background)
     }
 
-    /// 開始寫一則回答（主執行緒）
+    /// 開始寫一則回答（先掛上新的再結束舊的，避免切換期間靜音音訊中斷）
     static func start() -> BackgroundWork {
-        current?.end()
         let w = BackgroundWork()
-        w.taskID = UIApplication.shared.beginBackgroundTask(withName: "NineSun brain") { [weak w] in w?.endBackgroundTime() }
-        silence.start()
-        current = w
-        return w
-    }
-
-    /// 寫了多少字（給系統顯示進度；任何執行緒）
-    func tick(_ count: Int) {
-        DispatchQueue.main.async {
-            self.written = count
-            if #available(iOS 26.0, *), let t = self.continued as? BGContinuedProcessingTask {
-                t.progress.completedUnitCount = Int64(min(95, 5 + count / 4))
+        let setup = {
+            let prev = current
+            current = w
+            w.taskID = UIApplication.shared.beginBackgroundTask(withName: "NineSun answer") { [weak w] in
+                w?.endBackgroundTime()
             }
+            silence.start()
+            requestNotificationPermissionIfNeeded()
+            prev?.end()
         }
+        if Thread.isMainThread { setup() } else { DispatchQueue.main.async(execute: setup) }
+        return w
     }
 
     /// 寫完了（任何執行緒）
@@ -62,47 +48,59 @@ final class BackgroundWork {
         let finish = {
             guard !self.ended else { return }
             self.ended = true
-            if #available(iOS 26.0, *), let t = self.continued as? BGContinuedProcessingTask {
-                t.progress.completedUnitCount = 100
-                t.setTaskCompleted(success: true)
-            }
-            self.continued = nil
             self.endBackgroundTime()
-            if BackgroundWork.current === self { BackgroundWork.current = nil; BackgroundWork.silence.stop() }
+            if BackgroundWork.current === self {
+                BackgroundWork.current = nil
+                BackgroundWork.silence.stop()
+            }
         }
         if Thread.isMainThread { finish() } else { DispatchQueue.main.async(execute: finish) }
     }
 
     private func endBackgroundTime() {
-        if taskID != .invalid { UIApplication.shared.endBackgroundTask(taskID); taskID = .invalid }
+        if taskID != .invalid {
+            UIApplication.shared.endBackgroundTask(taskID)
+            taskID = .invalid
+        }
     }
 
-    private func askToContinue() {
-        guard !ended, continued == nil else { return }
-        guard #available(iOS 26.0, *) else { return }
-        if !Self.registered {
-            Self.registered = true
-            _ = BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.identifier, using: .main) { task in
-                guard let task = task as? BGContinuedProcessingTask else { task.setTaskCompleted(success: true); return }
-                // 已經寫完了：馬上結束
-                guard let w = BackgroundWork.current, !w.ended else { task.setTaskCompleted(success: true); return }
-                w.continued = task
-                task.progress.totalUnitCount = 100
-                task.progress.completedUnitCount = Int64(min(95, 5 + w.written / 4))
-                task.expirationHandler = { [weak w] in
-                    if let w, w.continued === task { w.continued = nil }
-                    task.setTaskCompleted(success: false)
-                }
-            }
+    static func requestNotificationPermissionIfNeeded() {
+        UNUserNotificationCenter.current().getNotificationSettings { settings in
+            guard settings.authorizationStatus == .notDetermined else { return }
+            UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
         }
-        let request = BGContinuedProcessingTaskRequest(identifier: Self.identifier, title: "NineSun 正在寫回答",
-                                                       subtitle: "切到別的 App 也會繼續寫")
-        request.strategy = .fail
-        try? BGTaskScheduler.shared.submit(request)
+    }
+
+    /// 只有在背景完成時才發一則完成通知，不在前景打擾
+    static func notifyReplyReady(_ text: String) {
+        let post = {
+            guard UIApplication.shared.applicationState != .active else { return }
+            let center = UNUserNotificationCenter.current()
+            center.removePendingNotificationRequests(withIdentifiers: [replyNotificationID])
+            center.removeDeliveredNotifications(withIdentifiers: [replyNotificationID])
+
+            let c = UNMutableNotificationContent()
+            switch UILang.current {
+            case .en: c.title = "NineSun finished replying"
+            case .es: c.title = "NineSun terminó de responder"
+            case .it: c.title = "NineSun ha finito di rispondere"
+            case .zh: c.title = "NineSun 已完成回答"
+            }
+            let flat = text.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if flat.isEmpty {
+                c.body = UILang.current == .zh ? "點開查看完整回覆" : "Tap to view reply"
+            } else {
+                c.body = flat.count > 80 ? String(flat.prefix(80)) + "…" : flat
+            }
+            c.sound = .default
+            center.add(UNNotificationRequest(identifier: replyNotificationID, content: c, trigger: nil))
+        }
+        if Thread.isMainThread { post() } else { DispatchQueue.main.async(execute: post) }
     }
 }
 
-/// 無聲的音訊（循環播一秒的靜音）
+/// 無聲的音訊（循環播一秒的靜音，讓系統允許背景持續運算直到答完）
 final class SilentAudio {
     private let engine = AVAudioEngine()
     private let player = AVAudioPlayerNode()
@@ -112,12 +110,20 @@ final class SilentAudio {
     init() {
         engine.attach(player)
         engine.connect(player, to: engine.mainMixerNode, format: format)
+        NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
+            guard let self, self.running,
+                  let info = note.userInfo,
+                  let raw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  AVAudioSession.InterruptionType(rawValue: raw) == .ended else { return }
+            try? AVAudioSession.sharedInstance().setActive(true)
+            if !self.engine.isRunning { try? self.engine.start() }
+            if !self.player.isPlaying { self.player.play() }
+        }
     }
 
-    /// 要在前景叫（背景不能開始播音訊）
     func start() {
         guard !running, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 44_100) else { return }
-        buffer.frameLength = buffer.frameCapacity   // 全是 0：沒有聲音
+        buffer.frameLength = buffer.frameCapacity
         let session = AVAudioSession.sharedInstance()
         do {
             try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
@@ -131,9 +137,9 @@ final class SilentAudio {
 
     func stop() {
         guard running else { return }
+        running = false
         player.stop()
         engine.stop()
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        running = false
     }
 }

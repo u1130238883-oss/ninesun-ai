@@ -25,7 +25,8 @@ public enum Mind {
             if exclude.contains(where: { $0.contains(key) }) || out.contains(where: { $0.contains(key) }) { continue }
             // 不同網頁抄同一句話（「但其實天空是無色的」）只列一次
             let f = Cite.fragment(s.text, focus: contrast)
-            guard !f.isEmpty, seen.insert(Think.key(f)).inserted else { continue }
+            let badLead = ["來看", "而言", "來說", "的話", "則是", "卻是", "因此", "所以"]
+            guard f.count >= 6, !badLead.contains(where: { f.hasPrefix($0) }), seen.insert(Think.key(f)).inserted else { continue }
             out.append("「\(f)」（\(s.host)）")
         }
         return out
@@ -64,7 +65,12 @@ public enum Mind {
         case .place: return ["要我查怎麼去「\(s)」、或那裡有什麼值得看的嗎？"]
         case .time: return ["想知道當時的背景和影響嗎？"]
         case .definition: return ["要我舉一個生活中的例子說明「\(s)」嗎？"]
-        case .compare: return ["告訴我你的預算和用途，我幫你挑一個。"]
+        case let .compare(a, b):
+            let shoppingCues = ["買", "手機", "筆電", "電腦", "車", "耳機", "相機", "平板", "家電", "iphone", "安卓", "android", "mac", "windows", "租房", "買房", "品牌", "型號", "值得買", "挑選"]
+            let low = (s + a + b).lowercased()
+            return shoppingCues.contains(where: { low.contains($0) })
+                ? ["告訴我你的預算和用途，我幫你挑一個。"]
+                : ["告訴我你最在意的條件，我幫你進一步比較。"]
         case .open: return []
         }
     }

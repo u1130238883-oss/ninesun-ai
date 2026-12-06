@@ -38,10 +38,11 @@ jobs:
           cp -R build-apple/llama.xcframework "$GITHUB_WORKSPACE/ios/Frameworks/"
           ls "$GITHUB_WORKSPACE/ios/Frameworks/llama.xcframework"
 
-      - name: Verify ThinkerNet & NineTwelve Swift tests
+      - name: Verify ThinkerNet, WebReasoning, Safety & NineTwelve Swift tests
         working-directory: ios/EchoCore
         run: |
-          swift test --filter "ThinkerNetTests|EchoCoreTests/testNineTwelve"
+          python3 -c 'import json, os; m = json.load(open("../NineSun/Resources/thinker.json")); assert m["format"] == "think-f16-v2", m["format"]; assert not os.path.exists("../NineSun/Resources/meaning.bin") and not os.path.exists("../NineSun/Resources/meaning.json"); assert os.path.getsize("../NineSun/Resources/ninesun.bin") < 10_000_000'
+          swift test --filter 'ThinkerNetTests|WebReasoningTests|WebRoutingTests|FollowUpTests|SafetyStressTests|Round28Tests|SynthesizeTests|MultiStepTests|EchoCoreTests\.EchoCoreTests'
 
       - name: Install XcodeGen
         run: brew install xcodegen
@@ -68,7 +69,7 @@ jobs:
             grep -B2 -A6 "error:" xcodebuild.log | head -150; tail -80 xcodebuild.log; exit 1
           fi
 
-      - name: Package IPA
+      - name: Package IPA & Source Zip
         working-directory: ios
         run: |
           rm -rf Payload && mkdir Payload
@@ -77,31 +78,43 @@ jobs:
           test -f Payload/NineSun.app/ninesun.bin
           test -f Payload/NineSun.app/thinker.bin
           test -f Payload/NineSun.app/thinker.json
+          test ! -e Payload/NineSun.app/meaning.bin
+          test ! -e Payload/NineSun.app/meaning.json
           test -f Payload/NineSun.app/NineSun
           # 大腦的 llama.cpp 要真的包進去，不然一打開就閃退
           test -d Payload/NineSun.app/Frameworks/llama.framework
           otool -L Payload/NineSun.app/NineSun | grep -i llama
           mkdir -p ../dist
           zip -qry ../dist/NineSun.ipa Payload
-          ls -la ../dist
+          git -C .. archive --format=zip --prefix=NineSun-source/ HEAD -o "$GITHUB_WORKSPACE/dist/NineSun-source.zip"
+          ls -lh ../dist
 
       - uses: actions/upload-artifact@v4
         with:
           name: NineSun-ipa
-          path: dist/NineSun.ipa
+          path: |
+            dist/NineSun.ipa
+            dist/NineSun-source.zip
 
       # 只在要出 IPA 時才發佈（commit 訊息裡有 [ipa]，或在 Actions 頁面手動執行）；平常只跑測試、確認能編譯
-      # 發佈成 release 有時會被 GitHub 擋（403）：IPA 另外放到分支 ninesun-ipa/build-N，
+      # 發佈成 release 有時會被 GitHub 擋（403）：IPA 與源碼包另外放到分支 ninesun-ipa/build-N，
       # 手機下載：https://github.com/<repo>/raw/ninesun-ipa/build-N/NineSun.ipa
-      - name: Save IPA to a branch
+      - name: Save IPA & Source to a branch
         if: contains(github.event.head_commit.message, '[ipa]') || github.event_name == 'workflow_dispatch'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          D="$RUNNER_TEMP/ipa" && mkdir -p "$D" && cp dist/NineSun.ipa "$D/"
+          D="$RUNNER_TEMP/ipa" && mkdir -p "$D" && cp dist/NineSun.ipa dist/NineSun-source.zip "$D/"
           cd "$D" && git init -q && git add . && git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -qm "NineSun build ${{ github.run_number }}"
-          git push -q "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}" HEAD:refs/heads/ninesun-ipa/build-${{ github.run_number }}
-          echo "下載：https://github.com/${GITHUB_REPOSITORY}/raw/ninesun-ipa/build-${{ github.run_number }}/NineSun.ipa"
+          for attempt in 1 2 3; do
+            if git push -q "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}" HEAD:refs/heads/ninesun-ipa/build-${{ github.run_number }}; then
+              break
+            fi
+            [ "$attempt" -lt 3 ] || exit 1
+            sleep 5
+          done
+          echo "IPA 下載：https://github.com/${GITHUB_REPOSITORY}/raw/ninesun-ipa/build-${{ github.run_number }}/NineSun.ipa"
+          echo "源碼下載：https://github.com/${GITHUB_REPOSITORY}/raw/ninesun-ipa/build-${{ github.run_number }}/NineSun-source.zip"
 
       - name: Publish release
         if: contains(github.event.head_commit.message, '[ipa]') || github.event_name == 'workflow_dispatch'
@@ -112,7 +125,9 @@ jobs:
           name: NineSun build ${{ github.run_number }}
           target_commitish: ${{ github.sha }}
           prerelease: true
-          files: dist/NineSun.ipa
+          files: |
+            dist/NineSun.ipa
+            dist/NineSun-source.zip
           body: |
-            NineSun 未簽名 IPA（九型十二宮 AI）。
+            NineSun 未簽名 IPA 與完整原始碼（NineSun-source.zip）。
             用 Sideloadly / AltStore / TrollStore 自行簽名安裝。

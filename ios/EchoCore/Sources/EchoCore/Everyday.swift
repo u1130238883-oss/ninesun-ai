@@ -200,7 +200,7 @@ public enum Everyday {
             let fixed: [String: String] = ["1-1": "元旦", "2-28": "和平紀念日", "4-4": "兒童節", "5-1": "勞動節（勞工放假）", "9-28": "教師節",
                                            "10-10": "國慶日", "10-25": "台灣光復節", "12-25": "行憲紀念日"]
             var why: String? = fixed["\(d.m)-\(d.d)"]
-            if why == nil, let f = Commonsense.festival(on: day), ["春節", "除夕", "清明節", "端午節", "中秋節"].contains(f) { why = f }
+            if why == nil, let f = Everyday.festival(on: day), ["春節", "除夕", "清明節", "端午節", "中秋節"].contains(f) { why = f }
             if why == nil {
                 let l = LunarCalendar.shared.lunar(d.y, d.m, d.d)
                 if l.month == 1 && l.day <= 3 { why = "春節" }
@@ -361,7 +361,7 @@ public enum Everyday {
             return "\(word)是星期\(weekdays[c.w - 1])（\(c.m) 月 \(c.d) 日）。"
         }
         var s = "\(word)是 \(c.y) 年 \(c.m) 月 \(c.d) 日，星期\(weekdays[c.w - 1])。"
-        if rest == "什麼日子", let f = Commonsense.festival(on: day) { s += "也是\(f)！" }
+        if rest == "什麼日子", let f = Everyday.festival(on: day) { s += "也是\(f)！" }
         let l = LunarCalendar.shared.lunar(c.y, c.m, c.d)
         s += "農曆是\(GZ.monthNames[l.month - 1])月\(GZ.lunarDayName(l.day))。"
         return s
@@ -443,7 +443,7 @@ public enum Everyday {
             when = cal.date(byAdding: DateComponents(month: 1, day: -1), to: make(c.y, c.m, 1)!)
         } else if ["年底", "跨年", "今年結束"].contains(target) {
             when = make(ymd(now).y, 12, 31); name = "今年的最後一天"
-        } else if let f = Commonsense.festivalNamed(target), let d = Commonsense.nextDate(of: f, from: now) {
+        } else if let f = Everyday.festivalNamed(target), let d = Everyday.nextDate(of: f, from: now) {
             when = d; name = f.name
         }
         guard let date = when else { return nil }
@@ -707,4 +707,100 @@ public enum Everyday {
         if a.unit.dim == "時" && (a.unit.show == "個月" || b.unit.show == "個月") { s += "（一個月用平均 30.4 天算）" }
         return s
     }
+
+    // MARK: - 節日日期演算法（國曆、農曆、第幾個星期幾、節氣）
+
+    struct FestivalSpec {
+        enum Rule { case solar(Int, Int), lunar(Int, Int), lunarLastDay, nth(Int, Int, Int), term(Double) }
+        let name: String
+        let aliases: [String]
+        let rule: Rule
+    }
+
+    static let festivalSpecs: [FestivalSpec] = [
+        FestivalSpec(name: "春節", aliases: ["農曆新年", "過年", "新年", "大年初一", "農曆年"], rule: .lunar(1, 1)),
+        FestivalSpec(name: "除夕", aliases: ["大年夜", "年三十"], rule: .lunarLastDay),
+        FestivalSpec(name: "元宵節", aliases: ["上元節", "小過年", "元宵"], rule: .lunar(1, 15)),
+        FestivalSpec(name: "清明節", aliases: ["清明"], rule: .term(15)),
+        FestivalSpec(name: "端午節", aliases: ["端陽節", "五月節", "端午"], rule: .lunar(5, 5)),
+        FestivalSpec(name: "七夕", aliases: ["七夕情人節", "乞巧節", "中國情人節"], rule: .lunar(7, 7)),
+        FestivalSpec(name: "中元節", aliases: ["鬼節", "七月半", "中元普渡"], rule: .lunar(7, 15)),
+        FestivalSpec(name: "中秋節", aliases: ["中秋", "八月節", "團圓節"], rule: .lunar(8, 15)),
+        FestivalSpec(name: "重陽節", aliases: ["重陽", "重九"], rule: .lunar(9, 9)),
+        FestivalSpec(name: "冬至", aliases: ["冬節"], rule: .term(270)),
+        FestivalSpec(name: "元旦", aliases: ["新年元旦", "一月一日"], rule: .solar(1, 1)),
+        FestivalSpec(name: "情人節", aliases: ["西洋情人節", "西方情人節"], rule: .solar(2, 14)),
+        FestivalSpec(name: "和平紀念日", aliases: ["228", "二二八", "二二八和平紀念日"], rule: .solar(2, 28)),
+        FestivalSpec(name: "婦女節", aliases: ["國際婦女節"], rule: .solar(3, 8)),
+        FestivalSpec(name: "愚人節", aliases: ["四月一日"], rule: .solar(4, 1)),
+        FestivalSpec(name: "兒童節", aliases: [], rule: .solar(4, 4)),
+        FestivalSpec(name: "勞動節", aliases: ["五一勞動節", "勞工節"], rule: .solar(5, 1)),
+        FestivalSpec(name: "母親節", aliases: [], rule: .nth(5, 2, 1)),
+        FestivalSpec(name: "父親節", aliases: [], rule: .solar(8, 8)),
+        FestivalSpec(name: "教師節", aliases: [], rule: .solar(9, 28)),
+        FestivalSpec(name: "國慶日", aliases: ["雙十節", "國慶", "十月十日"], rule: .solar(10, 10)),
+        FestivalSpec(name: "萬聖節", aliases: ["萬聖夜", "Halloween"], rule: .solar(10, 31)),
+        FestivalSpec(name: "感恩節", aliases: [], rule: .nth(11, 4, 5)),
+        FestivalSpec(name: "平安夜", aliases: ["聖誕夜"], rule: .solar(12, 24)),
+        FestivalSpec(name: "聖誕節", aliases: ["耶誕節", "聖誕", "耶誕", "Christmas"], rule: .solar(12, 25)),
+    ]
+
+    static func festivalNamed(_ t: String) -> FestivalSpec? {
+        let key = t.trimmingCharacters(in: .whitespacesAndNewlines)
+        return festivalSpecs.first { $0.name == key || $0.aliases.contains(key) }
+    }
+
+    static func festivalDate(_ f: FestivalSpec, year y: Int) -> Date? {
+        switch f.rule {
+        case let .solar(m, d):
+            return make(y, m, d)
+        case let .nth(m, n, wd):
+            guard let first = make(y, m, 1) else { return nil }
+            let w = ymd(first).w
+            return make(y, m, 1 + (wd - w + 7) % 7 + (n - 1) * 7)
+        case let .term(deg):
+            let day = Astro.localDay(Astro.solarTermJD(y, deg))
+            let (yy, mm, dd, _) = Astro.date(fromJD: Double(day) - 0.5)
+            return make(yy, mm, dd)
+        case .lunarLastDay, .lunar:
+            guard var d = make(y, 1, 1) else { return nil }
+            for _ in 0..<366 {
+                let c = ymd(d)
+                guard c.y == y else { break }
+                let l = LunarCalendar.shared.lunar(c.y, c.m, c.d)
+                switch f.rule {
+                case .lunarLastDay:
+                    if let next = cal.date(byAdding: .day, value: 1, to: d) {
+                        let nc = ymd(next)
+                        let nl = LunarCalendar.shared.lunar(nc.y, nc.m, nc.d)
+                        if nl.month == 1 && nl.day == 1 && !nl.isLeap { return d }
+                    }
+                case let .lunar(lm, ld):
+                    if !l.isLeap && l.month == lm && l.day == ld { return d }
+                default:
+                    break
+                }
+                guard let nxt = cal.date(byAdding: .day, value: 1, to: d) else { break }
+                d = nxt
+            }
+            return nil
+        }
+    }
+
+    static func nextDate(of f: FestivalSpec, from now: Date) -> Date? {
+        let today = cal.startOfDay(for: now)
+        let y = ymd(now).y
+        for yy in [y, y + 1] {
+            if let d = festivalDate(f, year: yy), d >= today { return d }
+        }
+        return nil
+    }
+
+    static func festival(on day: Date) -> String? {
+        let y = ymd(day).y
+        return festivalSpecs.first { f in
+            festivalDate(f, year: y).map { cal.isDate($0, inSameDayAs: day) } ?? false
+        }?.name
+    }
 }
+

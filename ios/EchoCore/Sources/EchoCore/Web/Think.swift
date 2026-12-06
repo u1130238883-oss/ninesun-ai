@@ -122,12 +122,54 @@ public enum Think {
         let s = Array(passage.unicodeScalars)
         guard span.start < s.count, span.end < s.count else { return span.text }
         let stops: Set<Unicode.Scalar> = ["。", "！", "？", "\n", "；", "!", "?"]
+        func isWordOrNum(_ idx: Int) -> Bool {
+            guard idx >= 0 && idx < s.count else { return false }
+            let u = s[idx].value
+            if (u >= 48 && u <= 57) || (u >= 65 && u <= 90) || (u >= 97 && u <= 122) { return true }
+            if (u == 44 || u == 46) && idx > 0 && idx + 1 < s.count {
+                let p = s[idx - 1].value, n = s[idx + 1].value
+                return (p >= 48 && p <= 57) && (n >= 48 && n <= 57)
+            }
+            return false
+        }
         var a = span.start, b = span.end
-        while a > 0 && !stops.contains(s[a - 1]) && span.start - a < 40 { a -= 1 }
-        while b + 1 < s.count && !stops.contains(s[b]) && b - span.end < 40 { b += 1 }
+        while a > 0 && !stops.contains(s[a - 1]) && span.start - a < 90 { a -= 1 }
+        if a > 0 && !stops.contains(s[a - 1]) {
+            while a < span.start && isWordOrNum(a - 1) && isWordOrNum(a) { a += 1 }
+            let clauseSeps: Set<Unicode.Scalar> = ["，", ",", "：", ":", "、", " "]
+            let probeEnd = min(a + 20, span.start)
+            if let k = (a..<probeEnd).first(where: { clauseSeps.contains(s[$0]) }) {
+                a = k + 1
+            }
+        }
+        while b + 1 < s.count && !stops.contains(s[b]) && b - span.end < 90 { b += 1 }
+        if b + 1 < s.count && !stops.contains(s[b]) {
+            var steps = 0
+            while steps < 12 && b + 1 < s.count && isWordOrNum(b) && isWordOrNum(b + 1) {
+                b += 1
+                steps += 1
+            }
+        }
         var out = ""
         out.unicodeScalars.append(contentsOf: s[a...min(b, s.count - 1)])
-        return out.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 若開頭有沒對齊的前半殘括號（如「y Statement），宣佈…」），清掉到右括號為止
+        var parenDepth = 0
+        let outChars = Array(out)
+        for (idx, ch) in outChars.enumerated() {
+            if ch == "（" || ch == "(" { parenDepth += 1 }
+            else if ch == "）" || ch == ")" {
+                if parenDepth > 0 { parenDepth -= 1 }
+                else {
+                    let rem = String(outChars[(idx + 1)...]).trimmingCharacters(in: CharacterSet(charactersIn: "，、：:；,.）)」』 \t\n"))
+                    if rem.count >= 8 && (span.text.isEmpty || rem.contains(span.text)) {
+                        out = rem
+                    }
+                    break
+                }
+            }
+        }
+        out = out.trimmingCharacters(in: CharacterSet(charactersIn: "，、：:；,.）)」』 \t\n"))
+        return Cite.balancePairs(out)
     }
 
     /// 不像答案的字（網頁標題、導覽、動詞、連接詞）：大腦抓到這些就不算
@@ -155,8 +197,11 @@ public enum Think {
         if t.hasPrefix("（") || t.contains("簡介及賞析") || t.contains("ISBN") || t.contains("出版社") && t.contains("：") { return true }
         if t.hasSuffix("？") || t.hasSuffix("?") || t.hasSuffix("...") || t.hasSuffix("…") { return true }
         // 文章簡介、hashtag 標題（「這篇文章旨在幫助你瞭解…」「⭐ 免費算命#喜歡一個人#…」）：講的是文章，不是答案
-        if t.contains("#") || t.contains("＃") || ["這篇文章", "本篇文章", "旨在", "小編", "懶人包", "延伸閱讀", "推薦閱讀", "帶你了解", "帶你瞭解", "一起來看"].contains(where: { t.contains($0) }) { return true }
+        if t.contains("#") || t.contains("＃") || ["這篇文章", "本篇文章", "旨在", "小編", "懶人包", "延伸閱讀", "推薦閱讀", "帶你了解", "帶你瞭解", "一起來看",
+                                                   "筆者", "娓娓道來", "真心推薦", "往下看", "看下去", "接下來就", "就讓我們", "一起來看看", "為大家整理", "幫你整理", "精選了"].contains(where: { t.contains($0) }) { return true }
         if t.contains(" - ") || t.contains("｜") || t.contains(" | ") { return true }
+        if t.range(of: #"^(?:\d+\s*[.:：．]\s*)?(?:[QqAa]\s*\d*\s*[.:：．、]|[問答問題解答]\s*[:：]|常見問題)"#, options: .regularExpression) != nil { return true }
+        if Cite.isQuestionEcho(t) { return true }
         if t.range(of: #"^\d+(\.\d+)*[\.、]\s*"#, options: .regularExpression) != nil && t.count <= 40 { return true }
         let digits = t.filter(\.isNumber).count
         return t.count >= 10 && digits * 4 > t.count
@@ -331,20 +376,29 @@ public enum Think {
         guard let ask = Understanding.itemsAsk(question) ?? fallback.map({ (subject: $0, kind: "") }), ask.subject.count >= 2 else { return nil }
         let subject = ask.subject
         let sents = contentSentences(pages)
+        let asksRecOrRecent = ["最近", "最新", "推薦", "好看", "好聽", "必看", "必讀", "熱門"].contains { question.contains($0) }
+        let genericMedia = ["電影", "書", "小說", "動畫", "影集", "劇", "歌", "漫畫", "作品", "故事"].contains(subject)
         var count: [String: Int] = [:]
         for s in sents where covers(s.text, subject, least: true) {
             for t in titles(s.text) where !covers(t, subject) && !subject.contains(t) && t.count <= 12 { count[t, default: 0] += 1 }
         }
         // 名字也常常寫成「灰姑娘、白雪公主、小紅帽」：跟主題同一句、用頓號分開的短名字
-        for s in sents where covers(s.text, subject, least: true) && !s.text.contains("《") {
-            let parts = s.text.components(separatedBy: "、")
-            guard parts.count >= 3 else { continue }
-            for (i, p) in parts.enumerated() {
-                var name = p
-                if i == 0 { name = String(p.split(whereSeparator: { "，：:是有如像".contains($0) }).last ?? Substring(p)) }
-                if i == parts.count - 1 { name = String(p.split(whereSeparator: { "，。等和及".contains($0) }).first ?? Substring(p)) }
-                name = name.trimmingCharacters(in: .whitespaces)
-                if (2...8).contains(name.count), !covers(name, subject) { count[name, default: 0] += 1 }
+        let enumCues = ["包括", "包含", "收錄", "代表作", "名著", "經典", "故事有", "作品有", "例如", "如：", "有："]
+        let badTokens = ["來", "的", "體驗", "感覺", "感知", "思想", "藝術", "方式", "類型", "方法", "原理", "理念"]
+        if !asksRecOrRecent && !genericMedia && count.isEmpty {
+            for s in sents where covers(s.text, subject, least: true) && !s.text.contains("《")
+                && enumCues.contains(where: { s.text.contains($0) }) {
+                let parts = s.text.components(separatedBy: "、")
+                guard parts.count >= 3 else { continue }
+                for (i, p) in parts.enumerated() {
+                    var name = p
+                    if i == 0 { name = String(p.split(whereSeparator: { "，：:是有如像".contains($0) }).last ?? Substring(p)) }
+                    if i == parts.count - 1 { name = String(p.split(whereSeparator: { "，。等和及".contains($0) }).first ?? Substring(p)) }
+                    name = name.trimmingCharacters(in: .whitespaces)
+                    if (2...8).contains(name.count), !covers(name, subject), !badTokens.contains(where: { name.contains($0) }) {
+                        count[name, default: 0] += 1
+                    }
+                }
             }
         }
         // 「這四部巨著」「該書」這種代稱不是作品名；主題自己說了有幾部（四大名著 → 4）就只留最常被提到的那幾部
@@ -356,7 +410,6 @@ public enum Think {
         // 主題不像作品、名字也不是用《》寫的，就交給一般的名單整理（不加書名號、不說「我會先看《希臘》」）
         let workWords = ["故事", "童話", "寓言", "神話", "作品", "代表作", "名作", "經典", "書", "小說", "詩", "詞", "散文", "電影", "影集", "劇",
                          "動畫", "漫畫", "歌", "專輯", "曲", "畫", "全集", "選集", "集", "名著", "文章", "篇"]
-        let titled = top.filter { t in sents.contains { $0.text.contains("《\(t)》") } }.count
         // 只有真的在問作品集才用（「世界七大奇蹟」碰到遊戲《奇蹟世界》也有書名號，但不是在問作品）
         guard workWords.contains(where: { subject.contains($0) || ask.kind.contains($0) }) else { return nil }
         var lines: [String] = []
@@ -386,6 +439,8 @@ public enum Think {
         let picked = WorkView.strong(found)
         if !picked.isEmpty {
             lines.append("🧠 我的看法：" + WorkView.opinion(title: subject, medium: "這些作品", picked: picked.map(\.theme)))
+        } else if asksRecOrRecent || subject.contains("有什麼") || subject.contains("有哪些") {
+            lines.append("🧠 我的看法：如果只挑一個開始，我會先看《\(top[0])》——它是網路上最常被提到的作品之一。")
         } else {
             lines.append("🧠 我的看法：如果只挑一個開始，我會先看《\(top[0])》——它是最常被提到的，通常也最能代表\(subject)的味道。")
         }
@@ -521,8 +576,11 @@ public enum Think {
                         if !names.contains(cc) { names.append(cc) }
                         continue
                     }
+                    let abstractFillers = ["科研", "航天", "製造", "製造業", "教育", "水平", "能力", "發展", "前景", "趨勢", "應用", "技術", "影響", "經濟", "社會", "文化", "生活", "產業", "市場", "資源", "環境", "政策", "制度", "方式", "因素", "優勢", "特色"]
                     guard let it = Understanding.item(c1), !isSubject(it), it != noun, fits(it),
                           !["情況", "資訊", "介紹", "排名", "列表", "名單", "比較", "推薦", "整理", "一覽", "時間", "長度", "日期", "價格", "查證", "說明", "備註", "來源", "版本"].contains(where: { it.contains($0) }),
+                          !(it.hasPrefix("其") && !(noun + subj).contains("其")),
+                          !abstractFillers.contains(where: { it.contains($0) && !(noun + subj).contains($0) }),
                           // 「葉菜類、根莖類」是分類，不是一樣一樣的東西（問「有哪些種類」時才要）
                           !(it.hasSuffix("類") && !(noun + subj).contains("類")),
                           !(dog && (it.hasSuffix("犬") || it.hasSuffix("狗")) && !isBreed(it, tail: ["犬", "狗"])),
@@ -535,6 +593,11 @@ public enum Think {
                 }
             }
             guard names.count >= (typed ? 2 : 3) else { continue }
+            if !typed, let thinker = ThinkerNet.shared,
+               let ev = thinker.verifyEvidence(question: question, sentence: String(s.text.prefix(160))),
+               (ev.label == "noise_fluff" && ev.noise >= 0.72) || (ev.label == "off_topic" && ev.offTopic >= 0.72) {
+                continue
+            }
             // 問品種：講毛色、花色的一串（「橘貓、虎斑貓、賓士貓」）是顏色，不是品種
             if animal != nil, ["毛色", "花色", "顏色", "常見色", "米克斯", "混種"].contains(where: { s.text.contains($0) }) { continue }
             if animal != nil, names.filter({ $0.hasSuffix("色") }).count * 2 >= names.count { continue }
@@ -636,6 +699,11 @@ public enum Think {
             let ca = count[a] ?? 0, cb = count[b] ?? 0
             return ca != cb ? ca > cb : (order.firstIndex(of: a) ?? 0) < (order.firstIndex(of: b) ?? 0)
         }
+        func hostCountRank(_ a: String, _ b: String) -> Bool {
+            let ha = hostsOf[a]?.count ?? 0, hb = hostsOf[b]?.count ?? 0
+            if ha != hb { return ha > hb }
+            return rank(a, b)
+        }
         // 同一種東西的名單會互相重疊（一串有 Java、Python，另一串有 Python、JavaScript）；
         // 跟誰都不重疊的那幾串多半是別的東西（「網路開發、資料分析、人工智慧」是用途，不是程式語言）。
         // 把有共同名字的串連成一群，只留最大的那一群（先比來自幾個網站，再比有幾串）
@@ -662,11 +730,10 @@ public enum Think {
         let agreed = order.filter { (count[$0] ?? 0) >= 2 }
         if typed {
             items = order.sorted(by: rank)
-        } else if agreed.count >= 4 {
-            // 好幾個句子都提到的才算（網頁上一次性的雜字不會被重複提到）；再補上講主題最完整的那一串裡的（「Python」可能只在一句裡）
-            items = agreed.sorted(by: rank)
-            // 跟這些名字有重疊的其他幾串也是同一種名單，裡面的也補上（最完整的那串先補）
-            for r in runs.filter({ r in r.about && r.items.filter { agreed.contains($0) }.count >= min(2, r.items.count - 1) }).sorted(by: { fuller($0.items) > fuller($1.items) }) {
+        } else if agreed.count >= 2 {
+            // 好幾個句子都提到的才算（網頁上一次性的雜字不會被重複提到）；再補上跟共同項目有重疊的其他幾串（如 Python）
+            items = agreed.sorted(by: hostCountRank)
+            for r in runs.filter({ r in r.about && r.items.filter { agreed.contains($0) }.count >= 1 }).sorted(by: { fuller($0.items) > fuller($1.items) }) {
                 for x in r.items where !items.contains(x) && items.count < 12 { items.append(x) }
             }
         } else if let best = runs.filter({ $0.about }).max(by: { fuller($0.items) < fuller($1.items) }) ?? runs.max(by: { fuller($0.items) < fuller($1.items) }),
@@ -679,11 +746,11 @@ public enum Think {
             let c = count[x] ?? 0, n = negative[x] ?? 0
             return !(n >= c && c * 2 < topCount) && c > 0
         }
-        // 只被提到一兩次、遠比前面的少的（「安理會常任理事國」的句子順便提到日本、印度想入常）：拿掉
+        // 只被提到一兩次、遠比前面的少的（「安理會常任理事國」的句子順便提到日本、印度想入常）：拿掉；但跨網站 (>=2 hosts) 提到的保留
         if !typed, let top = items.first.flatMap({ count[$0] }), top >= 3 {
             let floor = Int((Double(top) * 0.4).rounded(.up))
-            let kept = items.filter { (count[$0] ?? 0) >= floor }
-            if kept.count >= 3 { items = kept }
+            let kept = items.filter { (count[$0] ?? 0) >= floor || (hostsOf[$0]?.count ?? 0) >= 2 }
+            if kept.count >= 4 { items = kept }
         }
         // 同一個東西的兩種寫法（「台北」和「臺北市」）：只留一個（留完整的那個）
         func norm(_ x: String) -> String { x.replacingOccurrences(of: "臺", with: "台") }
@@ -798,11 +865,18 @@ public enum Think {
                    "究竟", "到底", "之謎", "至今", "仍", "尚", "應該", "也許", "是否", "如何", "為何", "並非", "另有", "歷來", "眾說",
                    "著名", "偉大", "所謂", "知名", "有名", "重要", "經典", "傳統", "現代", "古典", "深奧", "複雜", "完整", "整個", "不僅", "主要", "什麼", "關於", "不同", "狹義", "廣義", "簡單", "基本", "最"]
         let after = ["博士", "先生", "女士", "教授", "表示", "指出", "認為", "曾", "在", "於", "說", "今", "昨", "將", "也", "已", "出席", "接受", "獲", "近日", "日前", "回憶", "談", "與", "宣布", "透露", "受訪", "坦言", "直言", "強調", "出生", "生於", "出身", "本人", "筆下", "原名", "本名", "從", "把", "寫", "創作"]
-        var votes: [String: Int] = [:], quote: [String: (String, String)] = [:]
+        var votes: [String: Int] = [:], quote: [String: (String, String)] = [:], quoteScore: [String: Float] = [:]
         // 「愛因斯坦的相對論」這種寫法前面可能黏著別的字（「帶你秒懂愛因斯坦的相對論」），只拿來幫已經找到的名字加票
         var owners: [String] = []
+        let proposeCues = ["提出", "創立", "發明", "創辦", "發現"]
         for p in pages {
             for raw in p.text.components(separatedBy: CharacterSet(charactersIn: "。！？\n")) where raw.contains(subj) && raw.count <= 220 {
+                let ev = ThinkerNet.shared?.verifyEvidence(question: question, sentence: raw)
+                if let ev, (ev.label == "noise_fluff" && ev.noise >= 0.72) || (ev.label == "off_topic" && ev.offTopic >= 0.72) {
+                    continue
+                }
+                let direct = ev?.direct ?? 0
+                let boost = (direct >= 0.55 || proposeCues.contains { raw.contains($0) }) ? 1 : 0
                 var seen = Set<String>()
                 for pat in pats {
                     if pat == ownerPat {
@@ -824,8 +898,12 @@ public enum Think {
                             for stop in after { if let r = x.range(of: stop), x.distance(from: x.startIndex, to: r.lowerBound) >= 2 { x = String(x[..<r.lowerBound]) } }
                             guard (2...12).contains(x.count), !x.contains(subj), !subj.contains(x), !bad.contains(where: { x.contains($0) }),
                                   seen.insert(x).inserted else { continue }
-                            votes[x, default: 0] += 1
-                            if quote[x] == nil { quote[x] = (raw.trimmingCharacters(in: .whitespaces), p.host) }
+                            votes[x, default: 0] += 1 + boost
+                            let qSc = direct + Float(boost) * 0.25
+                            if quote[x] == nil || qSc > (quoteScore[x] ?? -1) {
+                                quote[x] = (raw.trimmingCharacters(in: .whitespaces), p.host)
+                                quoteScore[x] = qSc
+                            }
                         }
                     }
                 }
@@ -1127,11 +1205,18 @@ public enum Think {
                     let s = sentence(around: r.span, in: r.passage)
                     // 「不表示…便可以治療感冒」是在說不行，不是建議
                     let denies = ["不表示", "並不代表", "不代表", "並不能", "不能用來"].contains { s.contains($0) }
-                    guard s.count >= 8, !looksLikeNoise(s), !needCue || (want.contains(where: { s.contains($0) }) && !denies),
+                    guard s.count >= 8, !looksLikeNoise(s), !Cite.isQuestionEcho(s),
+                          !needCue || (want.contains(where: { s.contains($0) }) && !denies),
                           onTopic(question: question, sentence: s, passage: r.passage),
                           !usedHosts.contains(r.host) else { continue }
+                    if let ev = ThinkerNet.shared?.verifyEvidence(question: question, sentence: s),
+                       (ev.label == "noise_fluff" && ev.noise >= 0.72) || (ev.label == "off_topic" && ev.offTopic >= 0.72) {
+                        continue
+                    }
+                    let cited = Cite.whole(s, host: r.host)
+                    guard !cited.isEmpty else { continue }
                     usedHosts.insert(r.host)
-                    lines.append(Cite.whole(s, host: r.host))
+                    lines.append(cited)
                     shownFrom.append(r)
                 }
             }

@@ -128,7 +128,7 @@ class Destiny:
         return r9(self.life)
 
     def row_index(self, year):
-        return (year - self.by + 1) % 12
+        return (year - 2017) % 12
 
     def year(self, y):
         return self.natal[self.row_index(y)]

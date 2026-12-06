@@ -40,7 +40,8 @@ public final class EchoModel {
 
     public init(weights: Data, metaJSON: Data) throws {
         let meta = try JSONDecoder().decode(Meta.self, from: metaJSON)
-        guard meta.format == "echo0-f32-v1" else { throw EchoError.badFormat(meta.format) }
+        guard meta.format == "echo0-f32-v1" || meta.format == "echo0-f16-v1" else { throw EchoError.badFormat(meta.format) }
+        let isF16 = meta.format == "echo0-f16-v1"
         config = meta.config
         numParams = meta.num_params
         tokenizer = CharTokenizer(vocab: meta.vocab, unk: meta.specials.unk,
@@ -48,6 +49,14 @@ public final class EchoModel {
                                   eos: meta.specials.eos, fact: meta.specials.fact)
 
         let floats: [Float] = weights.withUnsafeBytes { raw in
+            if isF16 {
+                let n = raw.count / 2
+                var out = [Float](repeating: 0, count: n)
+                for i in 0..<n {
+                    out[i] = Brain.half(UInt16(littleEndian: raw.loadUnaligned(fromByteOffset: i * 2, as: UInt16.self)))
+                }
+                return out
+            }
             let n = raw.count / 4
             var out = [Float](repeating: 0, count: n)
             for i in 0..<n {

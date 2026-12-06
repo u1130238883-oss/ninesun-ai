@@ -39,4 +39,10 @@ jobs:
         run: |
           D="$RUNNER_TEMP/tape" && mkdir -p "$D" && cp web_tape.json.gz web_answers.txt "$D/"
           cd "$D" && git init -q && git add . && git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -qm "web exam ${{ github.run_number }} shard ${{ matrix.shard }}"
-          git push -q "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}" HEAD:refs/heads/tapes/web-exam-${{ github.run_number }}-${{ matrix.shard }}
+          for attempt in 1 2 3; do
+            if git push -q "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}" HEAD:refs/heads/tapes/web-exam-${{ github.run_number }}-${{ matrix.shard }}; then
+              break
+            fi
+            [ "$attempt" -lt 3 ] || exit 1
+            sleep $((attempt * 4))
+          done

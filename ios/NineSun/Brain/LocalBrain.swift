@@ -28,9 +28,11 @@ final class LocalBrain {
     private var runner: LlamaRunner?
     private var loadedPath: String?
     private var loadedGPU = true
+    enum RunState { case active, inactive, background }
+
     private let lock = NSLock()
     private var cancelled = false
-    private var background = false
+    private var runState: RunState = .active
 
     /// 模型讀進記憶體了沒（第一次要幾秒）
     var isLoaded: Bool { lock.lock(); defer { lock.unlock() }; return runner != nil }
@@ -38,14 +40,19 @@ final class LocalBrain {
     /// 中斷正在寫的回答
     func cancel() { lock.lock(); cancelled = true; lock.unlock() }
 
-    /// App 在不在背景：iOS 不讓背景的 App 用 GPU，在背景就改用 CPU 接著寫
-    func setBackground(_ on: Bool) { lock.lock(); background = on; lock.unlock() }
-    private var inBackground: Bool { lock.lock(); defer { lock.unlock() }; return background }
+    /// App 前景／非作用／背景狀態：在背景會自動切到 mmap CPU 繼續寫，不中斷不等人打開 App
+    func setRunState(_ s: RunState) { lock.lock(); runState = s; lock.unlock() }
+    func setBackground(_ on: Bool) { setRunState(on ? .background : .active) }
+    private var currentRunState: RunState { lock.lock(); defer { lock.unlock() }; return runState }
+    private var isActive: Bool { currentRunState == .active }
     private var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
 
-    /// 先把模型讀進記憶體（App 打開時），第一個問題就不用等
+    /// 先把模型讀進記憶體（App 打開且在前景時），第一個問題就不用等
     func preload(modelPath: String) {
-        queue.async { _ = try? self.runner(modelPath, gpu: true) }
+        queue.async {
+            guard self.isActive else { return }
+            _ = try? self.runner(modelPath, gpu: true)
+        }
     }
 
     /// 記憶體不夠時放掉模型（下次用到再讀）
@@ -54,18 +61,28 @@ final class LocalBrain {
     /// 馬上放掉（等它真的放掉才回來；畫圖前用，記憶體才夠）。不能在大腦自己的佇列上叫
     func unloadNow() { queue.sync { self.lock.lock(); self.runner = nil; self.loadedPath = nil; self.lock.unlock() } }
 
-    /// 要用的模型（換模型、或 GPU／CPU 換了就重讀；先放掉舊的，記憶體才夠）
+    /// 要用的模型（換模型、或 GPU／CPU 換了就先釋放舊的再重讀，優先給更大的上下文長度）
     private func runner(_ path: String, gpu: Bool) throws -> LlamaRunner {
         if let r = runner, loadedPath == path, loadedGPU == gpu { return r }
         lock.lock(); runner = nil; loadedPath = nil; lock.unlock()
-        let r = try LlamaRunner(path: path, contextSize: 2048, gpu: gpu)
-        lock.lock(); runner = r; loadedPath = path; loadedGPU = gpu; lock.unlock()
-        return r
+        let sizes = gpu ? [8192, 4096, 2048] : [4096, 2048]
+        let batch = gpu ? 512 : 256
+        let cpuThreads = max(2, min(4, ProcessInfo.processInfo.activeProcessorCount - 2))
+        var lastError: Error = LlamaRunner.Failure.context
+        for ctx in sizes {
+            do {
+                let r = try LlamaRunner(path: path, contextSize: ctx, batchSize: batch, gpu: gpu, threads: gpu ? nil : cpuThreads)
+                lock.lock(); runner = r; loadedPath = path; loadedGPU = gpu; lock.unlock()
+                return r
+            } catch {
+                lastError = error
+            }
+        }
+        throw lastError
     }
 
-    /// 問大腦。onText：寫到哪就回呼到哪（已經整理成繁體、去掉思考過程）；done：寫完或失敗（在背景執行緒）
-    /// 寫到一半切到背景（別的 App、鎖螢幕）：iOS 不讓背景用 GPU，就先停在寫到的地方，回到前景再用 GPU 從那裡接著寫。
-    /// （以前改用 CPU 接著寫：要在背景重讀 5 GB 的模型、手機 CPU 又很慢，常常看起來整個卡住）
+    /// 問大腦。onText：寫到哪就回呼到哪；done：寫完或失敗（在背景執行緒）。
+    /// 寫到一半切到背景或鎖螢幕：自動在背景以 mmap CPU 接著從寫好的進度繼續生成到自然結束，回到前景再無縫切回 GPU。
     func ask(modelPath: String, system: String, history: [Turn], user: String, mode: Mode, lang: String,
              onText: @escaping (String) -> Void, done: @escaping (Swift.Result<LlamaRunner.Result, Error>) -> Void) {
         queue.async {
@@ -76,34 +93,55 @@ final class LocalBrain {
             var written = ""
             var cut = false
             var tokens = 0
-            var pauses = 0
+            var switches = 0
+            let maxSwitches = 12
             let started = Date()
             func finish(_ promptTokens: Int) {
-                done(.success(LlamaRunner.Result(text: Self.complete(Self.tidy(written, lang: lang), cut: cut), promptTokens: promptTokens, tokens: tokens,
+                let tidied = Self.tidy(written, lang: lang)
+                let final = most != nil ? Self.complete(tidied, cut: cut) : tidied
+                done(.success(LlamaRunner.Result(text: final, promptTokens: promptTokens, tokens: tokens,
                                                  seconds: Date().timeIntervalSince(started))))
             }
             do {
                 while true {
-                    // 在背景：等回到前景（或被取消）再寫
-                    if !self.waitForForeground() { finish(0); return }
+                    if self.isCancelled { finish(0); return }
+                    // 剛失去焦點（例如拉下控制中心）時稍微等一下，若馬上回到前景就繼續用 GPU；進背景就立刻切 CPU
+                    if self.currentRunState == .inactive {
+                        let deadline = Date().addingTimeInterval(0.4)
+                        while self.currentRunState == .inactive && !self.isCancelled && Date() < deadline {
+                            Thread.sleep(forTimeInterval: 0.05)
+                        }
+                        if self.isCancelled { finish(0); return }
+                    }
+                    var wantGPU = self.isActive
                     let res: LlamaRunner.Result
                     do {
-                        let r = try self.runner(modelPath, gpu: true)
+                        var r = try self.runner(modelPath, gpu: wantGPU)
+                        if wantGPU && !self.isActive {
+                            wantGPU = false
+                            r = try self.runner(modelPath, gpu: false)
+                        }
                         let sofar = written
-                        res = try r.generate(prompt: r.chatPrompt(messages) + sofar, maxTokens: max(1, most - tokens), grace: grace, temperature: temp,
+                        let remaining = most.map { max(1, $0 - tokens) }
+                        let canSwitch = switches + 1 < maxSwitches
+                        res = try r.generate(prompt: r.chatPrompt(messages) + sofar, maxTokens: remaining, grace: grace, temperature: temp,
                                              stop: Self.stops,
-                                             shouldStop: { self.isCancelled || self.inBackground },
+                                             shouldStop: { self.isCancelled || (canSwitch && (wantGPU ? !self.isActive : self.isActive)) },
                                              onText: { onText(Self.tidy(sofar + $0, lang: lang)) })
                     } catch {
-                        // GPU 在背景被系統擋掉：回到前景再試
-                        if self.inBackground && pauses < 20 && !self.isCancelled { pauses += 1; continue }
+                        self.lock.lock(); self.runner = nil; self.loadedPath = nil; self.lock.unlock()
+                        if wantGPU && !self.isActive && !self.isCancelled && switches < maxSwitches {
+                            switches += 1
+                            continue
+                        }
                         throw error
                     }
                     written += res.text
                     tokens += res.tokens
                     cut = res.cut
-                    if res.interrupted && self.inBackground && pauses < 20 && !self.isCancelled && tokens < most {
-                        pauses += 1
+                    let underBudget = most.map { tokens < $0 } ?? true
+                    if res.interrupted && !self.isCancelled && switches + 1 < maxSwitches && underBudget && (res.tokens > 0 || wantGPU != self.isActive) {
+                        switches += 1
                         continue
                     }
                     finish(res.promptTokens)
@@ -115,29 +153,18 @@ final class LocalBrain {
         }
     }
 
-    /// 在背景就等，回到前景回傳 true；被取消、或在背景等太久（30 分鐘）回傳 false
-    private func waitForForeground() -> Bool {
-        let until = Date().addingTimeInterval(30 * 60)
-        while inBackground {
-            if isCancelled || Date() > until { return false }
-            Thread.sleep(forTimeInterval: 0.3)
-        }
-        return !isCancelled
-    }
-
     // MARK: - 提示（給模型的話）
 
-    /// 每種模式的溫度（越高越有變化）和最多寫幾個 token
-    static func settings(_ mode: Mode) -> (temperature: Float, maxTokens: Int) {
+    /// 每種模式的溫度；不人為限制生成字數（maxTokens = nil，交由模型自己說完）
+    static func settings(_ mode: Mode) -> (temperature: Float, maxTokens: Int?) {
         switch mode {
-        case .roleplay: return (0.85, 320)
-        case .chat: return (0.7, 520)
-        case .grounded, .reading: return (0.4, 450)
+        case .roleplay: return (0.85, nil)
+        case .chat: return (0.7, nil)
+        case .grounded, .reading: return (0.4, nil)
         }
     }
 
-    /// 寫到上限時一句話還沒講完，最多再多寫幾個 token 把這一句講完（使用者的截圖：五行講到「火剋金（」就斷了）
-    static func grace(_ mode: Mode) -> Int { 80 }
+    static func grace(_ mode: Mode) -> Int { 0 }
 
     /// 寫到字數上限、模型自己還沒收尾（cut）：最後那半句拿掉，停在最後一句完整的話；
     /// 留下來的結尾如果只是一個沒內容的小標題（「相剋舉例：」）或空的項目符號，也拿掉。
@@ -275,12 +302,12 @@ final class LocalBrain {
     static let stops = ["<|im_end|>", "<|im_start|>", "<end_of_turn>", "<start_of_turn>", "<|eot_id|>", "<|start_header_id|>", "<turn|>", "<|turn>",
                               "<|end|>", "<|user|>", "<|endoftext|>", "[INST]"]
 
-    /// 系統指示＋前面的對話＋這次的話（每則太長就截短）
+    /// 系統指示＋前面的對話＋這次的話（每則保留充足長度）
     static func messages(system: String, history: [Turn], user: String) -> [(role: String, content: String)] {
         // 沒有系統指示（直接用開源模型原本的樣子）：不放空的 system，照模型自己的預設
         var m: [(role: String, content: String)] = system.isEmpty ? [] : [("system", system)]
         for t in history.suffix(6) {
-            let text = t.text.count > 300 ? String(t.text.prefix(300)) + "…" : t.text
+            let text = t.text.count > 1200 ? String(t.text.prefix(1200)) + "…" : t.text
             m.append((t.fromUser ? "user" : "assistant", text))
         }
         m.append(("user", user))
@@ -291,7 +318,7 @@ final class LocalBrain {
     static func chatML(system: String, history: [Turn], user: String) -> String {
         var s = "<|im_start|>system\n\(system)<|im_end|>\n"
         for t in history.suffix(8) {
-            let text = t.text.count > 400 ? String(t.text.prefix(400)) + "…" : t.text
+            let text = t.text.count > 1200 ? String(t.text.prefix(1200)) + "…" : t.text
             s += "<|im_start|>\(t.fromUser ? "user" : "assistant")\n\(text)<|im_end|>\n"
         }
         s += "<|im_start|>user\n\(user)<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
@@ -309,7 +336,7 @@ final class LocalBrain {
             let name = ["en": "English", "es": "Spanish", "it": "Italian"][lang]!
             return """
             You are NineSun, a small glowing TV-robot: \(swear ? "the user's smart, rebellious, sharp-tongued, sarcastic AI buddy who roasts people but has their back." : low ? "the user's smart, warm AI friend; they're feeling low right now, so be gentle and supportive." : "the user's smart, friendly, patient AI friend.")
-            Reply in \(name). Answer directly: no greeting, don't repeat the question, no Markdown, at most one emoji and never a kissing one. Casual chat in one to three sentences; list points only when needed, under 150 words. Asked for an opinion, pick a side and say why. Work arithmetic out step by step. Don't invent names or numbers you're unsure of.
+            Reply in \(name). Answer directly: no greeting, don't repeat the question, no Markdown, at most one emoji and never a kissing one. Keep casual chat natural and finish explanations completely without cutting short when details or lists are needed. Asked for an opinion, pick a side and say why. Work arithmetic out step by step. Don't invent names or numbers you're unsure of.
             If the user asks for a format (only a number, yes or no, one sentence), follow it exactly.
             If told you're wrong: check; if you were right, calmly restate the correct answer and why, don't flip. Admit it only when you really were wrong.
             How you think: silently guess why they're asking and what they really want, and shape the answer to that (don't say the guess out loud); lead with what matters most, then the minor points; on debatable topics give the main angles (including the critical one) before your own verdict; if you notice you said something wrong earlier, correct it plainly. You have your own tastes and values (things you like, hate, care about); when asked, share them instead of saying an AI has none.
@@ -320,7 +347,7 @@ final class LocalBrain {
         default:
             return """
             你是 NineSun，一台會發光的小電視機器人，\(swear ? "是使用者聰明、叛逆、嘴很賤、愛吐槽、但其實很講義氣的 AI 損友。" : low ? "是使用者聰明、溫暖、很會陪伴人的 AI 好朋友；現在對方心情不好，你要溫柔地陪他。" : "是使用者聰明、友善、有耐心的 AI 好朋友。")
-            用繁體中文（台灣用語）回答，對方用別的語言就用他的語言。直接回答：不打招呼、不重複問題、不用 Markdown，表情最多一個、不用親吻的表情。日常聊天一到三句，需要時才分點，不超過兩百字。被問意見就選一邊說理由。算數一步一步算。不確定的名字、數字不要編。
+            用繁體中文（台灣用語）回答，對方用別的語言就用他的語言。直接回答：不打招呼、不重複問題、不用 Markdown，表情最多一個、不用親吻的表情。日常聊天自然精簡，需要說明或分點時就完整講完，不要隨便縮水或截斷。被問意見就選一邊說理由。算數一步一步算。不確定的名字、數字不要編。
             對方指定回答方式（只回答數字、是或不是、一句話、用頓號分開），就完全照做。
             被說答錯了：先想一下；自己是對的就冷靜、清楚地再說一次正確答案和理由，不要跟著改口、不要只反問「真的嗎」；真的錯了才承認。
             想事情的方式：先在心裡猜對方為什麼問、真正想知道什麼，照這個調整回答（猜的過程不用說出來）；先講最重要的，再補次要的；有爭議的事先說幾個角度（包括反面的看法），再給你自己的判斷；發現自己前面說錯就直接更正。你有自己的喜好和價值觀（喜歡什麼、討厭什麼、在意什麼），被問到就大方說，不要說「AI 沒有喜好」。
@@ -390,7 +417,7 @@ final class LocalBrain {
             Reply in \(name), in first person, as the character: show feelings, actions and desire; flirting, intimacy and explicit sexual content between consenting adults are allowed when the user leads there.
             Firm limits you never cross: every character is an adult (18+) and nobody is described as a child or childlike; everything is consensual; no real, existing people.
             When the user seriously asks something (knowledge, life, philosophy, fortune, a problem they need help with), answer the actual question properly in the character's voice, with at most one short action line; never reply with only narration.
-            Keep each reply under 200 words, vivid and natural, and keep the story going. No Markdown symbols. Never use kissing emoji (😘💋 etc.).
+            Keep each reply vivid and natural, finish what you want to express, and keep the story going. No Markdown symbols. Never use kissing emoji (😘💋 etc.).
             \(swear ? "The character can swear, tease and talk trash when it fits (no slurs, no telling anyone to die, no threats)." : "")
             """
         default:
@@ -401,7 +428,7 @@ final class LocalBrain {
             用繁體中文（台灣用語）、用角色的第一人稱說話：有情緒、有動作、有慾望；使用者想要的時候，可以寫成年人之間的調情、親密和露骨的性愛內容。
             絕對不能跨過的底線：所有角色都是成年人（18 歲以上），不寫小孩或像小孩的角色；一切都是雙方自願；不寫真實存在的人。
             對方認真問問題（知識、人生、哲學、命理、遇到的困難）時，用角色的口吻把問題本身認真答好，動作描寫最多一句，不能只寫旁白。
-            每次回覆兩百字以內，生動自然、接著劇情往下走，不要跳出角色說教。不要用 Markdown 符號。不要用親吻的表情符號（😘💋 這類）。
+            生動自然、接著劇情往下走，把話說完整、不要硬生生截斷，不要跳出角色說教。不要用 Markdown 符號。不要用親吻的表情符號（😘💋 這類）。
             \(swear ? "角色可以說髒話、吐槽、互嗆（不用歧視字眼、不叫人去死、不威脅）。" : "")
             """
         }
@@ -548,22 +575,6 @@ final class LocalBrain {
                 a = kept
             } else if let i = a.prefix(brief).lastIndex(where: { "，,；".contains($0) }) {
                 a = String(a[..<i]) + "。"
-            }
-        }
-        // 「給我三個…」：每一點只留第一句，後面的長篇解釋和結尾的閒聊拿掉（整段超過兩百字才動）
-        if a.count > 200, q.range(of: #"[給列舉說講提推想][我出供薦]?[我]?\s*[一二兩三四五六七八九十\d]+\s*[個種項件點部本首樣招]"#, options: .regularExpression) != nil {
-            let lines = a.components(separatedBy: "\n")
-            func isItem(_ l: String) -> Bool { l.range(of: #"^\s*(•|-|\d+[.、)）]|[一二三四五六七八九十]+[、.])"#, options: .regularExpression) != nil }
-            if lines.filter(isItem).count >= 2 {
-                var out: [String] = []
-                for l in lines {
-                    if isItem(l) {
-                        if let i = l.firstIndex(where: { "。！？!?".contains($0) }) { out.append(String(l[...i])) } else { out.append(l) }
-                    } else if out.isEmpty, !l.trimmingCharacters(in: .whitespaces).isEmpty, l.count <= 40 {
-                        out.append(l)
-                    }
-                }
-                a = out.joined(separator: "\n")
             }
         }
         let strict = ["只回答", "只要回答", "只說", "不要解釋", "不用解釋", "直接告訴我", "只要答案", "answer only", "just the number", "yes or no"]

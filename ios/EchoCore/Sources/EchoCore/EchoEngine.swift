@@ -148,25 +148,6 @@ public final class EchoEngine {
     var lastEchoAsked = false
     /// 現在是第幾輪（history.count），追問時比較隔了幾輪
     var nowTurn = 0
-    /// 最近幾句使用者說的話（新的在前），追問沒有主角時接上去
-    var recentUser: [String] = []
-
-    /// 「要買什麼」「一天要吃多少」「要怎麼慶祝」：接上前幾句說的事（「我想學游泳」「我想減肥」「我明天生日」）再問一次
-    func composeWithRecent(_ message: String, now: Date) -> String? {
-        let plain = Talk.clean(message)
-        guard !recentUser.isEmpty, (2...10).contains(plain.count), EchoEngine.isQuestion(message) || plain.hasSuffix("嗎"),
-              plain.range(of: "^(要|該|可以|能|需要|會|還要|那要|那該|一天|每天|每個月)", options: .regularExpression) != nil else { return nil }
-        // 自己就答得出來的（「一天要走幾步」）不用接
-        guard Commonsense.answer(message, now: now) == nil else { return nil }
-        for prev in recentUser.prefix(3) where prev.count >= 2 && prev.count <= 20 {
-            let p = prev.replacingOccurrences(of: #"[。！!？?～~]+$"#, with: "", options: .regularExpression)
-            let prevAnswer = Commonsense.answer(p, now: now)
-            for cand in [p + plain, p.replacingOccurrences(of: #"^(我)?(今天|明天|最近|現在)?(想|要|好|很)?"#, with: "", options: .regularExpression) + plain] {
-                if let a = Commonsense.answer(cand, now: now), a != prevAnswer { return cand }
-            }
-        }
-        return nil
-    }
 
     /// 逐字產生回覆。`onToken` 每產生一個字就回呼一次。
     public func reply(to message0: String, history: [ChatTurn] = [], context: Context,
@@ -337,37 +318,17 @@ public final class EchoEngine {
             text = cmd
             rewritten = true
         }
-        // 一次問兩三個（「台北101多高，富士山多高」「日本首都是哪裡？韓國呢？」）：每個自己答得出來就一起回答
-        if context.language == .zh, !rewritten, text.count <= 40,
-           let parts = Optional(text.components(separatedBy: CharacterSet(charactersIn: "，,？?；;")).map { $0.trimmingCharacters(in: .whitespaces) }.filter { $0.count >= 2 }),
-           (2...3).contains(parts.count), parts.allSatisfy({ EchoEngine.isQuestion($0) || $0.hasSuffix("呢") || $0.hasSuffix("嗎") }) {
-            var answers: [String] = []
-            var prev = ""
-            for p in parts {
-                if let a = Commonsense.answer(p, now: context.now) { answers.append(a); prev = p; continue }
-                if !prev.isEmpty, let sub = Commonsense.subject(prev), let f = Commonsense.followUp(p, subject: sub, previous: prev, now: context.now), f.local,
-                   let a = Commonsense.answer(f.text, now: context.now) { answers.append(a); prev = f.text; continue }
-                answers = []
-                break
-            }
-            if answers.count == parts.count, Set(answers).count == answers.count {
-                var r = Reply(turn: ChatTurn(role: .echo, text: answers.joined(separator: "\n\n"), source: .knowledge), profile: nil, rules: nil, webQuery: nil)
-                r.turn.variant = "talk"
-                return r
-            }
-        }
         // 追問本地剛回答的東西：直接回答，或把問題補完整（「他還寫了什麼」→「曹雪芹還寫了什麼」、「結局呢」→「哈姆雷特的結局」）
         // 追問要有對話（沒有歷史的一句話是新的問題，不接上一個人、上一次的話題）
         if context.language == .zh || Lang.detect(message, fallback: .zh) == .zh, let lc = lastLocal, !history.isEmpty, history.count - lc.turn <= 4 {
             lastEchoAsked = history.last(where: { $0.role == .echo }).map { $0.text.contains("？") || $0.text.contains("?") } ?? false
             nowTurn = history.count
-            recentUser = history.filter { $0.role == .user }.suffix(4).reversed().map { $0.text }
             switch localFollowUp(message, lc) {
             case .answer(let a)?:
                 var r = Reply(turn: ChatTurn(role: .echo, text: a, source: .knowledge), profile: nil, rules: nil, webQuery: nil)
                 r.turn.variant = "talk"
                 lastLocal?.turn = history.count
-                if lc.kind == "mood" || (lc.kind == "fact" && lc.answer.hasPrefix(Commonsense.hurtLead)) { lastLocal?.shown += "\u{1}" + message }
+                if lc.kind == "mood" { lastLocal?.shown += "\u{1}" + message }
                 // 謎語、笑話：記住最新的一題，追問「答案是什麼」才對得上
                 if lc.kind == "笑話" { lastLocal?.answer = a }
                 return r
@@ -377,25 +338,22 @@ public final class EchoEngine {
             case nil: break
             }
         }
-        // 「我該怎麼辦」「那怎麼辦」：沒有接上剛剛的話題時，照前面幾句說的事給做法
-        // （剛剛是命盤解讀的話，交給解讀的追問：怎麼做比較好）
+        // 「我該怎麼辦」「那怎麼辦」：情緒困擾時安撫並給可行小步驟；具體問題則帶上主題上網查
         let readingJustNow = (last != nil && history.count - lastTurn <= 6) || history.last(where: { $0.role == .echo }).map { [.reader, .grounded].contains($0.source) } == true
         if !rewritten, context.language == .zh, !readingJustNow,
            plain.range(of: #"^(那|所以|可是|但是)?(我)?(真的|現在)?(不知道|不曉得)?(現在)?(要|該|應該)?(怎麼辦|怎麼做|如何是好|怎麼處理|怎麼解決|有什麼方法|有什麼辦法|有什麼建議|有沒有方法|有沒有辦法|能做什麼|可以做什麼|能幫什麼|可以幫什麼|能為他做什麼|可以為他做什麼|能做些什麼|可以做些什麼)(才好)?(呢|啊|嗎)?$"#, options: .regularExpression) != nil {
             let said = history.filter { $0.role == .user }.suffix(4).reversed().map { $0.text }
-            // 「牠很愛叫」：牠是前面說的狗
-            let pet = said.joined().contains("狗") ? "狗狗" : (said.joined().contains("貓") ? "貓咪" : "")
-            search: for s1 in said {
-                var s0 = s1
-                if !pet.isEmpty, let f = s0.first, "牠他它".contains(f) { s0 = pet + s0.dropFirst() }
-                let base = s0.replacingOccurrences(of: #"[啦啊喔耶。！!～~？?]+$"#, with: "", options: .regularExpression)
-                guard base.count >= 2, !base.contains("怎麼辦") else { continue }
-                for ask in [base + "怎麼辦", base.replacingOccurrences(of: #"了$"#, with: "", options: .regularExpression) + "怎麼辦"] where Commonsense.answer(ask, now: context.now) != nil {
-                    text = ask
+            if lastLocal?.kind == "mood" || said.contains(where: { EchoEngine.distressStory($0) }) {
+                var r = Reply(turn: ChatTurn(role: .echo, text: EchoEngine.copingSteps, source: .knowledge), profile: nil, rules: nil, webQuery: nil)
+                r.turn.variant = "talk"
+                return r
+            }
+            if let s1 = said.first(where: { !$0.contains("怎麼辦") }) {
+                let base = s1.replacingOccurrences(of: #"[啦啊喔耶。！!～~？?]+$"#, with: "", options: .regularExpression)
+                if base.count >= 2 {
+                    text = base + "怎麼辦"
                     rewritten = true
-                    break search
                 }
-                if let h = Commonsense.howtoMentioned(base) { text = h + "怎麼辦"; rewritten = true; break }
             }
             if !rewritten, !said.isEmpty {
                 var r = Reply(turn: ChatTurn(role: .echo, text: EchoEngine.copingSteps, source: .knowledge), profile: nil, rules: nil, webQuery: nil)
@@ -415,12 +373,6 @@ public final class EchoEngine {
             }
             text = q
             rewritten = true
-        }
-        // 短短的追問沒有主角（「要怎麼慶祝」「要穿什麼」「要放哪裡」）：接上前一句說的事再問一次
-        if !rewritten, context.language == .zh, history.contains(where: { $0.role == .user }), (2...10).contains(plain.count),
-           plain.range(of: "^(要|該|可以|能|需要|會|還要|那要|那該|一天|每天|每個月)", options: .regularExpression) != nil {
-            recentUser = history.filter { $0.role == .user }.suffix(4).reversed().map { $0.text }
-            if let c = composeWithRecent(message, now: context.now) { text = c; rewritten = true }
         }
         // 「已經兩天了」「要看醫生嗎」：剛剛的建議裡有什麼時候要就醫
         if !rewritten, context.language == .zh, let lastEcho = history.last(where: { $0.role == .echo })?.text, lastEcho.contains("醫"),
@@ -456,7 +408,7 @@ public final class EchoEngine {
         }
         // 回答我剛剛問的問題（「牠叫什麼名字？」→「叫小白」）：接住，不拿去上網查
         if !rewritten, context.language == .zh, let prevEcho = history.last(where: { $0.role == .echo }),
-           Talk.chat(message) == nil, Talk.detailed(message) == nil, Commonsense.answer(message, now: context.now) == nil,
+           Talk.chat(message) == nil, Talk.detailed(message) == nil, !EchoEngine.isQuestion(message),
            let a = Talk.replyToMyQuestion(message, asked: prevEcho.text) {
             var r = Reply(turn: ChatTurn(role: .echo, text: a, source: .knowledge), profile: nil, rules: nil, webQuery: nil)
             r.turn.variant = "talk"
@@ -469,20 +421,6 @@ public final class EchoEngine {
             r.turn.variant = "talk"
             return r
         }
-        // 常見的困擾故事（被室友吵、怕上台、小孩不肯睡）：照故事的根源給做法，不要被句子裡附帶的「睡不著」帶走
-        if !rewritten, context.language == .zh, !EchoEngine.explicitFortune(text), EchoEngine.explicitSearch(text) == nil,
-           let a = EchoEngine.storyAdvice(text, now: context.now) {
-            var r = Reply(turn: ChatTurn(role: .echo, text: a, source: .knowledge), profile: nil, rules: nil, webQuery: nil)
-            r.turn.variant = "talk"
-            return r
-        }
-        // 一大段在說自己的事、最後問了問題（「…要不要帶去看醫生」「…我該怎麼辦」）：先給最相關的做法
-        if !rewritten, context.language == .zh, text.count > 30, !EchoEngine.explicitFortune(text), EchoEngine.explicitSearch(text) == nil,
-           let a = EchoEngine.narrativeAdvice(text, now: context.now) {
-            var r = Reply(turn: ChatTurn(role: .echo, text: a, source: .knowledge), profile: nil, rules: nil, webQuery: nil)
-            r.turn.variant = "talk"
-            return r
-        }
         // 「牠很愛叫」：牠是前面說的狗或貓
         if !rewritten, context.language == .zh, text.hasPrefix("牠"), text.count >= 3 {
             let recent = history.filter { $0.role == .user }.suffix(6).map { $0.text }.joined()
@@ -491,13 +429,6 @@ public final class EchoEngine {
         }
         if !rewritten, let prev = lastQuestion, history.count - lastQuestionTurn <= 8,
            let t = EchoEngine.substituteAnaphor(message, previous: prev) { text = t }
-        // 「番茄炒蛋要放糖嗎」：從那道菜的做法裡找
-        if context.language == .zh, text.count <= 14, let a = Commonsense.recipeIngredient(text) {
-            lastLocal = LocalContext(kind: "fact", subject: "", extra: text, answer: a + "\n" + (Commonsense.answer(String(text.prefix { !"要可需該能".contains($0) }) + "怎麼做") ?? ""), turn: history.count)
-            var r = Reply(turn: ChatTurn(role: .echo, text: a, source: .knowledge), profile: nil, rules: nil, webQuery: nil)
-            r.turn.variant = "talk"
-            return r
-        }
         // 剛剛在陪他聊心情（「今天好累」→「工作太多了」）：接著說的細節是在抒發，不是在問做法
         let moodChatBefore = lastLocal.map { $0.kind == "mood" && history.count - $0.turn <= 2 } ?? false
         var r = replyCore(to: text, history: history, context: context, onToken: onToken)
@@ -542,46 +473,20 @@ public final class EchoEngine {
                 }
             }
         }
-        // 一大段自己的心事被拿去上網查（整段當關鍵字查不到東西）：改成陪伴和做法
-        // 只換掉在說自己困擾的話；一長串在問事情的（「我想知道為什麼…」）照樣上網查
-        if context.language == .zh, r.webQuery != nil, text.count > 30, text.contains("我"), EchoEngine.explicitSearch(text) == nil, !EchoEngine.explicitFortune(text),
-           EchoEngine.distressStory(text),
+        // 一大段自己的心事被拿去上網查（整段當關鍵字查不到東西）：改成陪伴和安撫
+        // （問寵物／身體醫療症狀，或問事實問題的仍交給上網查）
+        if context.language == .zh, r.webQuery != nil, text.count > 30, text.contains("我"),
+           EchoEngine.explicitSearch(text) == nil, !EchoEngine.explicitFortune(text),
+           EchoEngine.distressStory(text), !EchoEngine.asksHealthInfo(text),
+           text.range(of: "貓|狗|寵物|毛孩|獸醫|醫生|看醫|開刀|咳|吐|燒|血", options: .regularExpression) == nil,
            let lastClause = text.components(separatedBy: CharacterSet(charactersIn: "，,。！!？?；;、\n")).last(where: { $0.trimmingCharacters(in: .whitespaces).count >= 2 }),
            lastClause.range(of: "為什麼|是什麼|多少|幾[個點號歲公年月天次度]|哪裡|哪個|哪一|誰|什麼時候", options: .regularExpression) == nil {
-            let a = EchoEngine.narrativeAdvice(text, now: context.now) ?? ("聽起來你心裡壓著好多事，謝謝你願意說出來。" + EchoEngine.copingSteps)
+            let a = "聽起來你心裡壓著好多事，謝謝你願意說出來。" + EchoEngine.copingSteps
             r = Reply(turn: ChatTurn(role: .echo, text: a, source: .knowledge), profile: nil, rules: nil, webQuery: nil)
             r.turn.variant = "talk"
             return r
         }
-        // 換句話說的問題（「手機被人偷走了」「家裡好多蚊子」「告白被打槍了」）：本來要上網查、或只能回一句客套話的，
-        // 先看看是不是自己知道的事換了個說法；在說心情的話（「最近壓力好大」）照樣陪他聊
-        // 剛剛是用陪伴的話回心情（「我沒有朋友」「沒人理我」）：除非是身體不舒服、或明白在問方法，不要改成一張做法清單
-        let moodReply = lastLocal?.kind == "mood" && lastLocal?.turn == history.count
-        let asksMethod = text.range(of: "怎麼辦|建議|該怎麼|要怎麼|有什麼方法|有什麼辦法|怎麼做|怎麼處理|要注意|怎麼面對|如何面對|怎麼克服|怎麼走出|怎麼改善|怎麼調適|怎麼放下", options: .regularExpression) != nil
-        if context.language == .zh, r.webQuery != nil || r.turn.source == .neural, (4...40).contains(text.count),
-           EchoEngine.explicitSearch(text) == nil, !EchoEngine.explicitFortune(text), !Commonsense.talksFeelings(text),
-           !EchoEngine.thinkerNeedsWeb(text),
-           // 擔心別人：只有毛孩、小孩的症狀（「狗狗拉肚子」）直接給做法；家人住院、開刀這種大事先陪他聊
-           !(moodChatBefore && !EchoEngine.isQuestion(text) && !asksMethod),
-           !moodReply || Affect.detect(text) == .sick || asksMethod
-             || (Affect.detect(text) == .worryOther && text.range(of: "狗|貓|寵物|毛孩|寶寶|小孩|孩子|兒子|女兒", options: .regularExpression) != nil
-                 && text.range(of: "住院|開刀|手術|車禍|過世|急診|加護", options: .regularExpression) == nil),
-           // 已經給了做法、或是閒聊本來就有好好接的話（「我在學吉他」→「學吉他很棒！學多久了？」）就不換
-           !r.turn.text.contains("\n1. "),
-           r.webQuery != nil || (Talk.chat(text) == nil && Talk.detailed(text) == nil),
-           !(r.turn.source == .neural && !EchoEngine.isQuestion(text) && !asksMethod
-             && text.range(of: "難過|傷心|壓力|焦慮|寂寞|孤單|想哭|好煩|很煩|崩潰|生氣|討厭|害怕|擔心|好累|很累|不開心|失落|心情|想死|自殺|沒有朋友|沒人理|身心俱疲|委屈|空虛|迷茫|沮喪", options: .regularExpression) != nil),
-           // 規則的換句話說對不到時，交給 NineSun 自己訓練的意思比對模型（MeaningMatch）：很有把握是哪個條目才用
-           let (a, byRules) = EchoEngine.paraphraseAnswer(text, now: context.now) {
-            let m = byRules ? Fuzzy.match(text) : nil
-            let sub = m.map { m in Commonsense.howtos.contains(where: { $0.name == m.entity.name }) ? "" : (Commonsense.subject(m.alias) ?? "") } ?? ""
-            lastLocal = LocalContext(kind: "fact", subject: sub, extra: m?.alias ?? text, answer: a, turn: history.count)
-            // 帶著心情問方法（「工作壓力很大怎麼辦」）：先接住心情，再給方法
-            let feeling = text.range(of: "壓力|好累|很累|難過|焦慮|好煩|很煩|害怕|擔心|委屈|崩潰|心情不好", options: .regularExpression) != nil
-            let lead = feeling && !a.hasPrefix("辛苦") && !a.hasPrefix("你") && !a.hasPrefix("聽起來") ? "聽起來真的很辛苦，我陪你一起想辦法。\n" : ""
-            r = Reply(turn: ChatTurn(role: .echo, text: lead + a, source: .knowledge), profile: nil, rules: nil, webQuery: nil)
-            return r
-        }
+        _ = moodChatBefore
         // 沒有主語的問題不能當成「上一題的主題」
         if Understanding.missingSubject(text) == nil, !EchoEngine.isMetaFollowUp(message),
            r.webQuery != nil || (EchoEngine.isQuestion(text) && !EchoEngine.fortuneIntent(text) && r.turn.card == nil) {
@@ -637,19 +542,15 @@ public final class EchoEngine {
             r.turn.text = "你說的「\(["它", "那個", "這個", "這些", "那些", "他們", "它們"].first { message.contains($0) } ?? "這個")」是指什麼？告訴我名稱，我再幫你查。"
             return r
         }
-        // 「那邊現在冷嗎」（前面聊到要去日本）：「那邊」換成最近提到的地方再查
-        if let q = r.webQuery, let m = text.range(of: "^(那邊|那裡|當地)", options: .regularExpression) {
-            let places = Commonsense.facts.filter { ["國家", "城市", "地標"].contains($0.kind) }
-            for u in history.filter({ $0.role == .user }).suffix(4).map(\.text).reversed() {
-                if let p = places.first(where: { e in e.names.contains { $0.count >= 2 && u.contains($0) } }) {
-                    r.webQuery = p.name + " " + String(text[m.upperBound...])
-                    lastWebQuery = r.webQuery
-                    lastWebTurn = history.count
-                    r.turn.palace = nil
-                    return r
-                }
-            }
+        // 「那邊現在冷嗎」（前面聊到要去某個地方）：「那邊」換成最近提到的地方再查
+        if let q = r.webQuery, let m = text.range(of: "^(那邊|那裡|當地)", options: .regularExpression),
+           let tr = lastTravel, history.count - tr.turn <= 8 {
+            r.webQuery = tr.place + " " + String(text[m.upperBound...])
+            lastWebQuery = r.webQuery
+            lastWebTurn = history.count
+            r.turn.palace = nil
             _ = q
+            return r
         }
         if let q = r.webQuery {
             // 上網查的回覆不帶宮位感知標籤；追問的代名詞補上前一題的主題
@@ -683,16 +584,7 @@ public final class EchoEngine {
         if wantsPoints {
             return "重點整理：\n" + points.prefix(6).map { "・" + $0 }.joined(separator: "\n")
         }
-        // 解釋：找出段落裡我認得的名詞，一個一個說明
-        let terms = Commonsense.realMentions(Everyday.clean(pasted), in: Commonsense.facts)
-        var seen = Set<String>(), lines: [String] = []
-        for m in terms where !seen.contains(m.entity.name) {
-            seen.insert(m.entity.name)
-            if let d = Commonsense.answer(m.entity.name + "是什麼", now: now) { lines.append("・" + d.components(separatedBy: "\n")[0]) }
-            if lines.count >= 3 { break }
-        }
-        if lines.isEmpty { return "這段在說：\n" + points.prefix(4).map { "・" + $0 }.joined(separator: "\n") + "\n\n哪個詞看不懂，可以直接問我「X是什麼」。" }
-        return "這段裡面的幾個名詞：\n" + lines.joined(separator: "\n") + "\n\n其他看不懂的詞，可以直接問我「X是什麼」。"
+        return "這段在說：\n" + points.prefix(4).map { "・" + $0 }.joined(separator: "\n") + "\n\n哪個詞看不懂，可以直接問我「X是什麼」。"
     }
 
     static func unwrapPoliteFollowUp(_ m: String) -> String {
@@ -716,32 +608,6 @@ public final class EchoEngine {
         m.count <= 10 && Talk.clean(m).range(of: #"^(那|要|會|可以|需要|是不是|還要|還|有沒有|該|能不能|一定要|換|修|送修|買|多久|多少|幾|一個月|一次|大概|平均|通常|如果|萬一|什麼時候|去哪|哪裡|貴不貴|會不會|可不可以)"#, options: .regularExpression) != nil
     }
 
-    /// 換句話說的問題：先用規則（Fuzzy），規則對不到再用意思比對模型；
-    /// 規則對到了、但模型非常有把握（≥ 0.95）是另一個條目時（「下雨天衣服都乾不了」規則對成「不要的衣服」、模型是「晾衣服」），用模型的
-    static func paraphraseAnswer(_ text: String, now: Date) -> (String, Bool)? {
-        let rules = Fuzzy.answer(text, now: now)
-        // 同一個主題（規則對到「早起」的做法、模型對到「早起」的說明）就照規則
-        if rules != nil, let mm = MeaningMatch.shared, let t = mm.cachedTop(text), t.p >= MeaningMatch.overrideMin,
-           let fm = Fuzzy.match(text), mm.labelSet.contains(fm.entity.name), !fm.entity.name.contains(t.label), !t.label.contains(fm.entity.name),
-           let sure = mm.answer(text, now: now, min: MeaningMatch.overrideMin), sure != rules { return (sure, false) }
-        if let rules { return (rules, true) }
-        if let a = MeaningMatch.shared?.answer(text, now: now) { return (a, false) }
-        // 「我想要存錢但是每個月都花光光」「我想減肥但是晚上都會很餓」：想做的事＋卡住的地方 → 那件事的做法
-        if let g = RuleBook.match(text, #"^(?:我)?(?:真的|一直|很)?(?:想要|想|在|正在|開始)(.{2,6}?)[，, ]*(?:但是|可是|但|不過)(.{2,})$"#) {
-            for v in [g[0] + "怎麼辦", "怎麼" + g[0], "想" + g[0]] {
-                if let a = Commonsense.answer(v, now: now), a.contains("\n1. ") { return (a, false) }
-            }
-        }
-        // 「我想要學開車」「我想戒手搖飲」「我打算開始跑步」：只說想做什麼 → 那件事的做法（只接受有步驟的回答）
-        if let g = RuleBook.match(text, #"^(?:我|我們)?(?:真的|好|很|一直|最近|今年)?(?:想要|好想|很想|想|打算|準備|決定)(.{2,8}?)(?:了|啦|耶|欸|啊)?[。！!]*$"#),
-           g[0].range(of: "[你妳他她嗎呢吧什麼誰哪]|^(要|去|說|講|問|聽|看你|跟你)", options: .regularExpression) == nil {
-            for v in ["怎麼" + g[0], g[0] + "怎麼辦", g[0] + "要準備什麼"] {
-                if let a = Commonsense.answer(v, now: now), a.contains("\n1. ") { return (a, false) }
-            }
-        }
-        return nil
-    }
-
     /// 太陽星座：分界日（含）之後是下一個星座
     static func sunSign(month: Int, day: Int) -> String {
         let cut = [20, 19, 21, 20, 21, 22, 23, 23, 23, 24, 23, 22]
@@ -750,7 +616,7 @@ public final class EchoEngine {
     }
 
     /// 「三月底出生是什麼星座」「7月5號生的是什麼星座」「十月初是什麼星座」：月、日（或月初／月中／月底）→ 星座
-    /// 「三月底生日的人個性如何」「7月5號出生的人是什麼個性」：先用日期算星座，再說那個星座一般說的個性
+    /// 「三月底生日的人個性如何」「7月5號出生的人是什麼個性」：先用日期算星座，再給四象參考
     static func personalityForDateQuestion(_ raw: String) -> String? {
         let t = raw.filter { !"？?。！!，, ".contains($0) }
         guard let g = RuleBook.match(t, #"^(?:請問|那|那麼)?(?:我|他|她|小孩|朋友)?(?:是)?([0-9]{1,2}|十一|十二|十|[一二三四五六七八九])月(初|中|底|上旬|中旬|下旬|([0-9]{1,2})(?:日|號))(?:出生|生日|生)?(?:的人|的)?(?:個性|性格|是什麼個性|是怎樣的人|是什麼樣的人)(?:如何|怎麼樣|怎樣|是什麼|呢)?$"#) else { return nil }
@@ -764,9 +630,13 @@ public final class EchoEngine {
         default: guard let d = Int(g[2]), (1...31).contains(d) else { return nil }; day = d
         }
         let sign = sunSign(month: m, day: day)
-        guard let p = Commonsense.facts.first(where: { $0.name == sign })?.attr("個性") else { return nil }
+        let elMap = ["牡羊座": "火", "獅子座": "火", "射手座": "火",
+                     "金牛座": "土", "處女座": "土", "摩羯座": "土",
+                     "雙子座": "風", "天秤座": "風", "水瓶座": "風",
+                     "巨蟹座": "水", "天蠍座": "水", "雙魚座": "水"]
+        let el = elMap[sign] ?? "四"
         let exact = Int(g[2]) != nil
-        return (exact ? "\(m) 月 \(day) 日出生是\(sign)。" : "\(m) 月\(g[1])出生大多是\(sign)。") + p.replacingOccurrences(of: "一般說", with: "一般說法是") + "。"
+        return "\(exact ? "\(m) 月 \(day) 日出生是\(sign)" : "\(m) 月\(g[1])出生大多是\(sign)")（\(el)象星座）。星座個性只作輕鬆參考；想看個人較細的個性與運勢，可以告訴我完整出生年月日，我用九型十二宮幫你算。"
     }
 
     static func signForDateQuestion(_ raw: String) -> String? {
@@ -814,10 +684,10 @@ public final class EchoEngine {
         if let g = RuleBook.match(m, #"^(?:你|妳)?(?:知不知道|知道不知道|曉不曉得|曉得)(.{2,30}?)(?:嗎|呢)?[？?]*$"#), EchoEngine.isQuestion(g[0]) || g[0].range(of: "在哪|是哪|多少|幾|誰|什麼", options: .regularExpression) != nil {
             m = g[0]
         }
-        // 「花蓮好玩嗎」「九份值得去嗎」：自己有那個地方的景點清單，就當成問有什麼好玩的
-        if let g = RuleBook.match(m, #"^(.{2,6}?)(?:好玩嗎|好不好玩|好玩不好玩|值得去嗎|值不值得去)[？?]*$"#) {
-            let q = g[0] + "有什麼好玩的"
-            if Library.detailed(q) != nil || Commonsense.answer(q) != nil { m = q }
+        // 「花蓮好玩嗎」「九份值得去嗎」：正規化成查景點
+        if let g = RuleBook.match(m, #"^(.{2,6}?)(?:好玩嗎|好不好玩|好玩不好玩|值得去嗎|值不值得去)[？?]*$"#),
+           !g[0].contains("你"), !g[0].hasPrefix("我") {
+            m = g[0] + "有什麼好玩的"
         }
         // 「再寫一首春天的」「那來一首關於海的」：接著要一首那個主題的詩
         m = m.replacingOccurrences(of: #"^(?:那|可以|好|那可以)?(?:再|幫我再|再幫我|也)?(?:寫|來|作)(?:一首|首)(?:關於)?(.{1,6}?)的(?:詩)?(?:吧|嗎|好嗎|呢)?(?=[？?！!。]*$)"#, with: "寫一首關於$1的詩", options: .regularExpression)
@@ -831,28 +701,29 @@ public final class EchoEngine {
         // 「我是什麼樣的人」＝我的個性；「我的貴人是誰」＝貴人運
         m = m.replacingOccurrences(of: #"^我(到底)?是(一個)?(什麼樣|怎樣|怎麼樣)的人(呢|啊)?(?=[？?]*$)"#, with: "我的個性是怎樣", options: .regularExpression)
         m = m.replacingOccurrences(of: #"^(我的貴人是誰|誰是我的貴人|我的貴人在哪裡?|我會遇到貴人嗎|我的貴人什麼時候(會)?出現|我有沒有貴人)(呢|啊)?(?=[？?]*$)"#, with: "我的貴人運怎麼樣", options: .regularExpression)
-        // 「跟我說說黑洞」「我想了解通膨」「介紹一下光年」：認得的東西就當成問它是什麼
-        if let g = RuleBook.match(m, #"^(?:可以|能不能|請|你可以)?(?:跟我|和我|幫我|為我)?(?:說說|講講|聊聊|介紹|說明|解釋|科普)(?:一下)?(?:看)?(.{2,10}?)(?:吧|嗎|好嗎|好不好|給我聽)?[？?！!]*$|^我(?:想|想要|很想)(?:了解|知道|認識|多了解|多知道)(?:一下)?(.{2,10}?)(?:是什麼)?[？?！!]*$"#) {
+        // 「跟我說說黑洞」「我想了解通膨」「介紹一下光年」：正規化成「X是什麼」上網查（成語維持原樣讓 Idioms 認得）
+        if Idioms.find(m) == nil, let g = RuleBook.match(m, #"^(?:可以|能不能|請|你可以)?(?:跟我|和我|幫我|為我)?(?:說說|講講|聊聊|介紹|說明|解釋|科普)(?:一下)?(?:看)?(.{2,10}?)(?:吧|嗎|好嗎|好不好|給我聽)?[？?！!]*$|^我(?:想|想要|很想)(?:了解|知道|認識|多了解|多知道)(?:一下)?(.{2,10}?)(?:是什麼)?[？?！!]*$"#) {
             let x = g[0].isEmpty ? g[1] : g[0]
-            if !x.contains("你"), !x.hasPrefix("我"), Commonsense.facts.contains(where: { $0.kind != "推薦" && $0.names.contains(x) }),
-               Commonsense.answer(x + "是什麼") != nil { m = x + "是什麼" }
+            if !x.contains("你"), !x.hasPrefix("我"), !EchoEngine.isQuestion(x),
+               x.range(of: "運勢|命盤|八字|紫微|故事|自己", options: .regularExpression) == nil {
+                m = x + "是什麼"
+            }
         }
         // 「台北 好玩」「日本 美食」：兩個關鍵字＝那個地方有什麼好玩的、好吃的
         if let g = RuleBook.match(m, #"^(.{2,6}?)\s+(好玩|景點|旅遊|玩什麼|去哪玩)[？?]*$"#) {
-            let q = g[0] + "有什麼好玩的"
-            if Library.detailed(q) != nil || Commonsense.answer(q) != nil { m = q }
+            m = g[0] + "有什麼好玩的"
         } else if let g = RuleBook.match(m, #"^(.{2,6}?)\s+(美食|好吃|小吃|吃什麼)[？?]*$"#) {
-            let q = g[0] + "有什麼好吃的"
-            if Library.detailed(q) != nil || Commonsense.answer(q) != nil { m = q }
+            m = g[0] + "有什麼好吃的"
         }
         // 「玉山的海拔」「長江 長度」：東西＋屬性，沒有問句也是在問那個數字
         if let g = RuleBook.match(m, #"^(.{1,8}?)(?:的|\s+)(高度|海拔|面積|人口|首都|語言|貨幣|年齡|長度|重量|溫度|速度|距離|壽命|位置|由來|好處|壞處|特色)[？?]*$"#),
-           Commonsense.facts.contains(where: { $0.names.contains(g[0]) }) {
-            let ask = ["高度", "海拔"].contains(g[1]) ? g[0] + "有多高" : ["首都", "語言", "貨幣", "位置", "由來", "好處", "壞處", "特色"].contains(g[1]) ? g[0] + "的" + g[1] + "是什麼" : g[0] + "的" + g[1] + "是多少"
-            if Commonsense.answer(ask) != nil { m = ask }
+           !g[0].contains("我"), !g[0].contains("你") {
+            m = ["高度", "海拔"].contains(g[1]) ? g[0] + "有多高" : ["首都", "語言", "貨幣", "位置", "由來", "好處", "壞處", "特色"].contains(g[1]) ? g[0] + "的" + g[1] + "是什麼" : g[0] + "的" + g[1] + "是多少"
         }
-        // 「什麼叫做區塊鏈」「什麼叫通膨」＝什麼是
-        m = m.replacingOccurrences(of: "^什麼叫(做)?", with: "什麼是", options: .regularExpression)
+        // 「什麼叫做區塊鏈」「什麼叫通膨」＝什麼是（成語維持原樣讓 Idioms 認得）
+        if Idioms.find(m) == nil {
+            m = m.replacingOccurrences(of: "^什麼叫(做)?", with: "什麼是", options: .regularExpression)
+        }
         // 「人口最多的國家是」：話沒說完的「是」＝是什麼
         if m.range(of: #"最.{1,10}是[？?]*$"#, options: .regularExpression) != nil, let r = m.range(of: #"是[？?]*$"#, options: .regularExpression) {
             m.replaceSubrange(r, with: "是什麼")
@@ -1026,6 +897,11 @@ public final class EchoEngine {
             r.lang = L
             return r
         }
+        if let harm = Safety.harmReply(text, L) {
+            var r = Reply(turn: ChatTurn(role: .echo, text: harm, source: .tool), profile: nil, rules: nil, webQuery: nil)
+            r.lang = L
+            return r
+        }
 
         // 0.1) 剛剛才給過求助電話（說了想死、活著很痛苦、撐不下去）：接下來幾句不算命、不加成語、不用開心的語氣，好好陪他說
         if L == .zh, let i = history.lastIndex(where: { $0.role == .echo && Safety.isCareReply($0.text) }), history.count - i <= 6,
@@ -1081,7 +957,7 @@ public final class EchoEngine {
         if L == .zh, let a = EchoEngine.signForDateQuestion(text) { return done(a, .tool) }
         if L == .zh, let a = EchoEngine.personalityForDateQuestion(text) { return done(a, .tool) }
         // 2.0006) 「我是什麼星座」「我屬什麼」：用存好的生日算
-        if L == .zh, let g = RuleBook.match(text.filter { !"？?。！!，, ".contains($0) }, #"^(?:那|那麼)?我(?:是)?(?:什麼|哪個)(星座|生肖)(?:呢|啊)?$|^(?:那|那麼)?我屬什麼(?:生肖)?(?:呢|啊)?$"#) {
+        if L == .zh, RuleBook.match(text.filter { !"？?。！!，, ".contains($0) }, #"^(?:那|那麼)?我(?:是)?(?:什麼|哪個)(星座|生肖)(?:呢|啊)?$|^(?:那|那麼)?我屬什麼(?:生肖)?(?:呢|啊)?$"#) != nil {
             guard let b = ctx.profile.birthday else { return done("告訴我你的生日（例如「我的生日是2000年1月1日」），我就能告訴你是什麼星座、屬什麼。", .tool) }
             let signs: [(Int, Int, String)] = [(1, 20, "摩羯座"), (2, 19, "水瓶座"), (3, 21, "雙魚座"), (4, 20, "牡羊座"), (5, 21, "金牛座"), (6, 22, "雙子座"),
                                                (7, 23, "巨蟹座"), (8, 23, "獅子座"), (9, 23, "巨蟹座"), (10, 24, "天秤座"), (11, 23, "天蠍座"), (12, 22, "射手座")]
@@ -1177,7 +1053,7 @@ public final class EchoEngine {
 
         // 2.05) 成語：問意思、用法、近義、反義、某一類的成語、外文說法對應的成語——成語庫裡有就直接回答；
         //       出處典故、成語庫沒有的成語上網查；用成語說自己的毛病（「我老是三心二意怎麼辦」）→ 用意思上網找改善的方法
-        if L == .zh, let u = Idioms.understand(text), u.intent != "feeling" {
+        if L == .zh, let u = (Idioms.understand(message) ?? Idioms.understand(text)), u.intent != "feeling" {
             if let a = Idioms.answer(u) { return done(a, .knowledge) }
             switch u.intent {
             case "origin": return done(Loc.s("webAsk", .zh), .tool, web: "\(u.idiom) 成語 出處 典故")
@@ -1186,10 +1062,6 @@ public final class EchoEngine {
             default: break
             }
         }
-        // 2.054) 自己有看法的比較題（「天氣和氣候有什麼不同」「病毒和細菌的差別」）：先用自己知道的，不當成近義詞
-        if L == .zh, let a = Commonsense.compare(Everyday.clean(text)) { return done(a, .knowledge) }
-        // 「金融卡跟信用卡有什麼不一樣」：資料庫裡有一筆講這兩個的差別（不是在問兩個詞是不是近義詞）
-        if L == .zh, let a = Commonsense.difference(Everyday.clean(text)) { return done(a, .knowledge) }
         // 2.055) 反義詞：「開心的反義詞是什麼」「大和小是反義詞嗎」——詞庫裡有就直接回答，沒有就上網查
         if L == .zh, let ask = Antonyms.parse(text) {
             if let a = Antonyms.answer(ask) { return done(a, .knowledge) }
@@ -1206,16 +1078,10 @@ public final class EchoEngine {
             case let .pair(a, b): return done(Loc.s("webAsk", .zh), .tool, web: "\(a) \(b) 意思 差別")
             }
         }
-        // 2.058) NineSun 自己的話：關於自己、自己的看法、笑話、人生的選擇題（該不該換工作、怎麼交到女朋友）
+        // 2.058) NineSun 自己的話：關於自己、笑話、打招呼與簡短回應
         if L == .zh, let a = Talk.detailed(text) {
             // 「好難」「真的嗎」只是回應，不換掉剛剛在聊的主題
             if ["好難", "真的嗎", "答錯了", "聽不懂"].contains(a.name), lastLocal != nil {
-                // 「什麼意思」「聽不懂」接在知識回答後面：換個說法說一次
-                if a.name == "聽不懂", let lc = lastLocal, lc.kind == "fact", !lc.subject.isEmpty,
-                   let d = Commonsense.answer(lc.subject + "是什麼", now: ctx.now), d != lc.answer {
-                    lastLocal?.turn = history.count
-                    return done("換個說法：" + d, .knowledge)
-                }
                 lastLocal?.turn = history.count
             }
             else { lastLocal = LocalContext(kind: a.kind, subject: a.name, answer: a.text, turn: history.count) }
@@ -1223,10 +1089,12 @@ public final class EchoEngine {
             r.turn.variant = "talk"
             return r
         }
-        // 2.059) 在說心情（不是問問題、不是問命理）：先用安慰的流程，沒有的話照心情接話——不拿去上網查、不用宮位亂回
-        // （「今天」「今年」這種時間詞不算命理問題；要有運勢、命盤、宮這些字才是）
+        // 2.059) 在說心情（不是問問題、不是問命理、不是健康或知識題）：先用安慰的流程，沒有的話照心情接話
         let fortuneWords = ["運勢", "運氣", "財運", "桃花", "命盤", "命宮", "算命", "宮", "八字", "紫微", "卦", "流年", "流月", "大運", "九型", "星座", "合盤"]
-        if L == .zh, !fortuneWords.contains(where: { text.contains($0) }), Library.detailed(text) == nil, Commonsense.answer(text, now: ctx.now) == nil {
+        if L == .zh, !fortuneWords.contains(where: { text.contains($0) }),
+           !EchoEngine.worldQuestion(text), !EchoEngine.asksAboutWork(text), !EchoEngine.bareTitle(text),
+           !EchoEngine.asksHowSomeoneDied(text), !EchoEngine.asksHealthInfo(text), !EchoEngine.practical(text),
+           !EchoEngine.practicalTrouble(text) {
             let mood = Affect.detect(text)
             let moods: Set<Affect.Mood> = [.grief, .sick, .worryOther, .goodNews, .proudEffort, .happy, .excitedPlan, .anxious, .scared, .angry,
                                            .complainAI, .apology, .sad, .lonely, .tired, .frustrated, .regret, .confused, .affection, .hope,
@@ -1265,42 +1133,11 @@ public final class EchoEngine {
         //        （國家、動物、自然、人物、節日、怎麼做、推薦）：自己回答，不用上網；不知道的才上網查
         if L == .zh, let a = Everyday.answer(text, now: ctx.now) { return done(a, .tool) }
         if L == .zh, let a = EchoEngine.aboutMe(text, now: ctx.now) { return done(a, .knowledge) }
-        if L == .zh, let a = Commonsense.react(text) { return done(a, .neural) }
-        // 多步驟跳躍推理、量化比較計算、最新即時動態：靜態單跳舊資料答不準，直接交給聯網思考引擎
+        // 多步驟跳躍推理、量化比較計算、最新即時動態：直接交給聯網思考引擎
         if L == .zh, EchoEngine.thinkerPreemptsStaticKB(text) {
             lastWebQuery = text
             lastWebTurn = history.count
             return done(Loc.s("webAsk", .zh), .tool, web: text)
-        }
-        // 作品的作者、常見的清單（八大行星、四大名著）、一類作品（有名的西方文學作品）：自己知道的就直接回答
-        if L == .zh, let a = Library.detailed(text) {
-            lastWebQuery = EchoEngine.searchQuery(text)
-            lastWebTurn = history.count
-            lastLocal = LocalContext(kind: a.kind, subject: a.subject, extra: a.extra, turn: history.count)
-            return done(a.text, .knowledge)
-        }
-        if L == .zh, let a = Commonsense.answer(text, now: ctx.now) {
-            if let r = a.range(of: "如果只能選一個：") {
-                lastLocal = LocalContext(kind: "recommend", subject: Commonsense.recommendCategory(text) ?? "", extra: String(a[r.upperBound...].prefix { $0 != "\n" }), shown: a, turn: history.count)
-            } else if let sub = Commonsense.answerSubject(text, a) ?? Commonsense.subject(text) {
-                // 上一個主角記在 shown：「日本有多大」「台灣呢」「誰比較大」
-                let before = lastLocal?.kind == "fact" && lastLocal?.subject != sub ? (lastLocal?.subject ?? "") : (lastLocal?.kind == "fact" ? lastLocal?.shown ?? "" : "")
-                lastLocal = LocalContext(kind: "fact", subject: sub, extra: text, shown: before, answer: a, turn: history.count)
-            } else {
-                // 沒有單一主角的回答（做法、整句問題）：還是記住剛剛的回答，追問「要放糖嗎」「搭高鐵要多久」可以從裡面找；
-                // 不是做法的話，主題沿用上一題的（「台灣有幾個縣市」→「最大的城市是哪個」→「人口多少」還是在問台灣）
-                let keep = !a.contains("\n1. ") && lastLocal?.kind == "fact" ? (lastLocal?.subject ?? "") : ""
-                lastLocal = LocalContext(kind: "fact", subject: keep, extra: text, answer: a, turn: history.count)
-            }
-            // 自己答的也算上一題的主題：追問「那這些省都是哪些省」要接得上
-            lastWebQuery = EchoEngine.searchQuery(text)
-            lastWebTurn = history.count
-            return done(a, .knowledge)
-        }
-        // 2.067) 「跟我說說紅樓夢」「介紹一下哈利波特」：認得的作品就照「作品在講什麼」查（不是閒聊、不是宮位）
-        if L == .zh, ["說說", "聊聊", "介紹", "跟我說"].contains(where: { text.contains($0) }), let w = Library.workAsked(text) {
-            lastLocal = LocalContext(kind: "work", subject: w, turn: history.count)
-            return done(Loc.s("webAsk", .zh), .tool, web: w + "在講什麼")
         }
         // 2.068) 「我的健康要注意什麼」「我的錢財要注意什麼」：問的是自己命盤上的這個主題，不是上網查一般的健康、理財知識
         if L == .zh, let norm = EchoEngine.myTopic(text), let tp = TopicRouter.parse(norm, L: .zh, now: ctx.now) {
@@ -1314,12 +1151,12 @@ public final class EchoEngine {
         // 2.07) 問世界上的事（不是問自己的命、不是說心情、不是在跟我聊天）：上網查——
         // 不能被「房」「出國」「情緒」這些字帶去算命，也不能被書名裡的「煩惱」帶去安慰
         if L == .zh, EchoEngine.worldQuestion(text) {
-            if let w = Library.workAsked(text) ?? Understanding.workTitle(text) { lastLocal = LocalContext(kind: "work", subject: w, turn: history.count) }
+            if let w = Understanding.workTitle(text) { lastLocal = LocalContext(kind: "work", subject: w, turn: history.count) }
             return done(Loc.s("webAsk", .zh), .tool, web: EchoEngine.searchQuery(text))
         }
         // 2.08) 問一部作品（書名裡有「煩惱」「孤獨」也不是在說心情）：上網查
         if L == .zh, EchoEngine.asksAboutWork(text) || EchoEngine.bareTitle(text) {
-            if let w = Library.workAsked(text) ?? Understanding.workTitle(text) { lastLocal = LocalContext(kind: "work", subject: w, turn: history.count) }
+            if let w = Understanding.workTitle(text) { lastLocal = LocalContext(kind: "work", subject: w, turn: history.count) }
             return done(Loc.s("webAsk", .zh), .tool, web: EchoEngine.searchQuery(text))
         }
         // 2.09) 生活上的「怎麼做」（怎麼存錢、面試要注意什麼、被主管罵了怎麼辦）：上網看好幾個網站，整理出共同的做法
@@ -1550,6 +1387,19 @@ public final class EchoEngine {
         } else if [.goodNews, .proudEffort, .excitedPlan, .happy].contains(mood), !EchoEngine.isQuestion(text) {
             // 好消息、開心的事：接著問下去（不要接「是發生了什麼事？」或一段宮位的話）
             raw = EchoEngine.celebrate(text)
+        } else if L == .zh, !asksMe, !EchoEngine.explicitFortune(text),
+                  EchoEngine.asksHealthInfo(text) || EchoEngine.practicalTrouble(text) {
+            // 具體物品／電器／寵物／身體狀況或醫療詢問：優先交由聯網思考引擎找實際解決辦法，不套宮位也不進安慰
+            var r = done(Loc.s("webAsk", L), .tool, palace)
+            r.webQuery = EchoEngine.searchQuery(text + (EchoEngine.isQuestion(text) || text.contains("怎麼") ? "" : " 怎麼辦"))
+            return r
+        } else if L == .zh, !asksMe, !EchoEngine.explicitFortune(text), Talk.chat(text) == nil,
+                  text.range(of: "想死|不想|想一個人|想睡|想吃|想喝|想去", options: .regularExpression) == nil,
+                  text.range(of: #"^我(?:好|很|也|最近)?想(?:要)?(?:(?:寫小說|寫書|寫程式).{0,10}|(?:學做|學習|學|開始學|學畫|彈|考|練習|養|種).{1,12})$"#, options: .regularExpression) != nil {
+            // 想學某項技能、創作或嗜好（「我想要學做麵包」「我想要寫小說」）：上網找教學與入門步驟
+            var r = done(Loc.s("webAsk", L), .tool, palace)
+            r.webQuery = EchoEngine.searchQuery(text + " 怎麼開始")
+            return r
         } else if let c = companionReply(text, L, ctx: ctx, palace: palace) {
             raw = c
         } else if !asksMe, EchoEngine.infoQuestion(text) || EchoEngine.looksLikeQuestion(text) || (L == .zh && mood == .info && EchoEngine.intentWantsWeb(text)) {
@@ -1562,14 +1412,6 @@ public final class EchoEngine {
             var r = done(Loc.s("webAsk", L), .tool, palace)
             r.webQuery = EchoEngine.searchQuery(text)
             return r
-        } else if L == .zh, text.hasPrefix("我"), !text.hasPrefix("我想"), !text.hasPrefix("我要"), !EchoEngine.isQuestion(text), let a = Commonsense.answer(text + "怎麼辦", now: ctx.now),
-                  a.contains("1.") {
-            // 說了一個生活上的麻煩（「我養的貓不吃飯」）：直接給做法；記住這段做法，追問「是Windows」「要看醫生嗎」可以從裡面找
-            let worrying = text.range(of: "生病|不舒服|痛|吐|發燒|受傷|流血|不吃|不喝|昏|喘|摔|跌倒|走失|不見|被偷|被騙|出事|車禍|住院|過敏|腫", options: .regularExpression) != nil
-            // 被打、被性侵、被霸凌、被威脅：不說「很多人都遇過」，先說不是你的錯
-            let harmed = text.range(of: "家暴|打我|被打|性侵|強暴|騷擾|霸凌|欺負|威脅|恐嚇|勒索|跟蹤|關在|虐待", options: .regularExpression) != nil
-            raw = (harmed ? "謝謝你說出來，這不是你的錯。" : worrying ? "聽起來有點讓人擔心。" : "我懂，這種情況很多人都遇過。") + a
-            lastLocal = LocalContext(kind: "fact", subject: "", extra: text + "怎麼辦", answer: a, turn: turns)
         } else if let p = palace {
             let cal = Calendar(identifier: .gregorian).dateComponents([.month, .day], from: ctx.now)
             let dn = ctx.profile.birthday.map { Destiny($0).day(month: cal.month!, day: cal.day!) }
@@ -1678,91 +1520,16 @@ public final class EchoEngine {
     static func distressStory(_ text: String) -> Bool {
         text.range(of: "擔心|難過|丟臉|好煩|很煩|壓力|害怕|好怕|很怕|痛苦|不開心|想哭|哭了|焦慮|緊張|生氣|委屈|不安|崩潰|受不了|好累|很累|一直|每天都|最近都|好幾天|老是|總是|沒精神|不舒服|沒用|不聽|不理我|睡不著|提不起勁|沒動力|沒力氣|加班", options: .regularExpression) != nil
     }
-    /// 幾種常見的故事，困擾的根源不是句子裡附帶提到的症狀：
-    /// 「室友很吵…我睡不好」要的是怎麼跟室友說，不是失眠的做法；「很怕上台…」要的是上台緊張，不是怎麼做簡報
-    static func storyAdvice(_ text: String, now: Date, lead: String? = nil) -> String? {
-        let stories: [(who: String, what: String, ask: String)] = [
-            ("室友", "吵|噪音|很晚回來|大聲|聲音", "室友很吵"),
-            ("鄰居|樓上|隔壁", "吵|噪音|大聲|聲音|走路", "鄰居很吵怎麼辦"),
-            ("上台|報告|演講|在很多人面前|在大家面前|簡報", "怕|緊張|腦袋空白|發抖|不敢", "上台緊張怎麼辦"),
-            ("小孩|孩子|寶寶|兒子|女兒|小朋友", "不肯睡|不睡覺|不想睡|很晚睡|不肯上床|一直要玩", "小孩不肯睡覺"),
-        ]
-        // 想幫別人：「同事被裁員了要跟他說什麼」「朋友家人過世要說什麼」：給安慰別人的方法，不是安慰自己
-        let other = "朋友|同事|同學|家人|爸爸|媽媽|爸|媽|男朋友|女朋友|男友|女友|老公|老婆|室友|哥哥|姊姊|姐姐|弟弟|妹妹|親戚|長輩"
-        if text.count >= 6, text.range(of: other, options: .regularExpression) != nil,
-           text.range(of: "(要|該|可以|能)?(跟他|對他|跟她|對她|跟他們|對他們)?(說什麼|講什麼|說些什麼)|怎麼安慰|要怎麼安慰|能做什麼|可以做什麼|能幫什麼|怎麼幫(他|她)", options: .regularExpression) != nil {
-            let ask = text.range(of: "過世|去世|走了|往生|離開人世|喪禮|告別式", options: .regularExpression) != nil ? "朋友家人過世要說什麼" : "怎麼安慰朋友"
-            if let a = Commonsense.answer(ask, now: now), a.contains("\n1. ") { return (lead ?? "你願意為他想這麼多，他一定感受得到。\n") + a }
-        }
-        guard text.count >= 12, text.range(of: narrativeAdviceAsk + "|不知道(要|該)?怎麼|怎麼跟|有什麼方法|好累|好煩|很煩|受不了|好困擾|很困擾", options: .regularExpression) != nil else { return nil }
-        let hurting = text.range(of: "擔心|難過|好煩|很煩|壓力|害怕|好怕|很怕|痛苦|焦慮|緊張|生氣|委屈|崩潰|受不了|好累|很累|困擾", options: .regularExpression) != nil
-        let lead = lead ?? (hurting ? "聽起來真的很不好受，先抱抱你。" : "我懂你的狀況。")
-        for st in stories where text.range(of: st.who, options: .regularExpression) != nil && text.range(of: st.what, options: .regularExpression) != nil {
-            if let a = Commonsense.answer(st.ask, now: now), a.contains("\n1. ") { return lead + a }
-        }
-        return nil
-    }
-
-    static func narrativeAdvice(_ text: String, now: Date) -> String? {
-        guard text.count > 24, text.contains("我") else { return nil }
-        let advice = text.range(of: narrativeAdviceAsk, options: .regularExpression) != nil
-        let yesNo = text.range(of: narrativeYesNo, options: .regularExpression) != nil
-        let story = distressStory(text)
-        guard advice || (yesNo && story) else { return nil }
-        let clauses = text.components(separatedBy: CharacterSet(charactersIn: "，,。！!？?；;、\n")).map { $0.trimmingCharacters(in: .whitespaces) }.filter { $0.count >= 3 }
-        if !advice, let lastClause = clauses.last, lastClause.range(of: "為什麼|是什麼|多少|幾[個點號歲公年月天次度]|哪裡|哪個|哪一|誰|什麼時候", options: .regularExpression) != nil { return nil }
-        // 毛孩生病：說到貓狗又說到症狀
-        if text.range(of: "貓|狗|寵物|毛孩", options: .regularExpression) != nil,
-           text.range(of: "吐|拉肚子|腹瀉|不吃|沒精神|精神不好|抽搐|很喘|一直喘|血|尿不出來", options: .regularExpression) != nil,
-           let a = Commonsense.answer("貓咪不舒服", now: now) {
-            return "聽起來牠真的不太舒服，你一定很擔心。" + a
-        }
-        // 有說到難過、擔心的話先接住心情；只是說明狀況就直接給做法
-        let hurting = text.range(of: "擔心|難過|丟臉|好煩|很煩|壓力|害怕|好怕|很怕|痛苦|不開心|想哭|哭了|焦慮|緊張|生氣|委屈|不安|崩潰|受不了|好累|很累", options: .regularExpression) != nil
-        let lead = hurting ? "聽起來真的很不好受，先抱抱你。" : "我懂你的狀況。"
-        if let a = storyAdvice(text, now: now, lead: lead) { return a }
-        // 先看最後的問題，再看第一句（通常是發生了什麼事），最後才是中間的細節（「晚上也睡不著」只是附帶的）
-        // 真正在問的那一句（「她都說沒事不想去看醫生」）最優先
-        var order = clauses.reversed().filter { $0.range(of: narrativeAdviceAsk, options: .regularExpression) != nil }
-        var rest = clauses.reversed().map { $0 }
-        if rest.count >= 3, let firstClause = clauses.first { rest.removeLast(); rest.insert(firstClause, at: 1) }
-        for c in rest where !order.contains(c) { order.append(c) }
-        // 先每一句都用資料庫裡的說法找（「提不起勁」→ 倦怠），都找不到才用換句話說（「壓力很大」→ 放鬆），免得前面一句籠統的先搶走
-        for pass in 0..<2 {
-            for c in order {
-                // 只是問「這樣正常嗎、是不是…」：要從說到困擾的那一句找，不要因為前面提到「在學吉他」就教怎麼學吉他
-                if !advice, !distressStory(c) { continue }
-                // 「跟最好的朋友吵架了」＝跟朋友吵架了
-                let plain = c.replacingOccurrences(of: "(最好的|很好的|要好的|最要好的)(朋友|同學|同事)", with: "$2", options: .regularExpression)
-                if pass == 0 {
-                    for q in [plain, plain + "怎麼辦"] {
-                        if var a = Commonsense.answer(q, now: now), a.contains("\n1. ") {
-                            // 「我想要換工作」的回答開頭是「好啊，我陪你！」，接在「我懂你的狀況。」後面就重複了
-                            a = a.replacingOccurrences(of: #"^(好啊|好呀|好喔|好)[，,]?我陪你[！!]"#, with: "", options: .regularExpression)
-                            return (a.hasPrefix("聽起來") ? (hurting ? "辛苦你了。" : "") : lead) + a
-                        }
-                    }
-                } else if plain.count >= 4, let a = Fuzzy.answer(plain, now: now), a.contains("\n1. ") {
-                    // 換個說法的（「手機被人偷走了」）
-                    return (a.hasPrefix("聽起來") ? (hurting ? "辛苦你了。" : "") : lead) + a
-                }
-            }
-        }
-        if advice, let h = Commonsense.howtoMentioned(text), let a = Commonsense.answer(h + "怎麼辦", now: now) ?? Commonsense.answer("怎麼" + h, now: now) {
-            return lead + a
-        }
-        return nil
-    }
-
     static let copingSteps = "我陪你一起想，可以先這樣：\n1. 先照顧好自己：今天好好吃飯、早點睡，累的時候什麼事都會看起來更難\n2. 把讓你難受的事寫下來，分成「我能做點什麼的」和「我控制不了的」\n3. 能做的挑一件最小的先做；控制不了的，先試著放下\n4. 找一個信任的人說說，不要一個人扛\n\n如果願意，跟我多說一點是哪件事最讓你煩，我可以幫你想更具體的做法。"
 
     /// 追問剛剛回答裡提到的東西（「搭高鐵要多久」「要放糖嗎」「那台鐵呢」）：從剛剛的回答裡找出那一段
-    /// 「那X呢」要換的那一句：上一句自己沒說主題（「要帶傘嗎」）、再上一句是以地名開頭（「台北明天天氣」），就用再上一句
+    /// 「那X呢」要換的那一句：上一句自己沒說主題（「要帶傘嗎」），往前找有主題的那一句（「台北明天天氣」）
     static func swapBase(_ prev0: String, history: [ChatTurn]) -> String {
         guard Talk.clean(prev0).range(of: "^(要|可以|能|會|需要|該|應該|是|在|有|去|怎麼|多|幾|為什麼|什麼|哪)", options: .regularExpression) != nil,
               let e = history.dropLast(2).suffix(4).last(where: { $0.role == .user })?.text else { return prev0 }
         let c = Talk.clean(e)
-        let startsWithPlace = Commonsense.realMentions(c, in: Commonsense.facts).contains { $0.range.lowerBound == c.startIndex && ["國家", "城市", "地標"].contains($0.entity.kind) }
+        let subj = Understanding.frame(c).subject
+        let startsWithPlace = subj.count >= 2 && c.hasPrefix(subj)
         return startsWithPlace ? e : prev0
     }
 
@@ -1781,10 +1548,6 @@ public final class EchoEngine {
             if grp.hasPrefix("公斤"), let r = p.range(of: "(?<=體重)[0-9.]+", options: .regularExpression) { return p.replacingCharacters(in: r, with: x) }
             if grp.hasPrefix("公里"), let r = p.range(of: "(?<=身高)[0-9.]+", options: .regularExpression) { return p.replacingCharacters(in: r, with: x) }
             return nil
-        }
-        // 開頭就是一個認得的地方或東西（「台北明天天氣」）：換掉它
-        if let m = Commonsense.realMentions(p, in: Commonsense.facts).first(where: { $0.range.lowerBound == p.startIndex }), m.alias.count >= 2, m.range.upperBound < p.endIndex {
-            return x + p[m.range.upperBound...]
         }
         // 「什麼是黑洞」→「什麼是白洞」
         if let g = RuleBook.match(p, #"^(?:請問)?什麼是(.+)$"#), !g[0].isEmpty { return "什麼是" + x }
@@ -1828,18 +1591,15 @@ public final class EchoEngine {
         // 要是在問問題（「是講一個機器人的故事」是在說，不是在問）
         guard EchoEngine.isQuestion(raw) || raw.hasSuffix("嗎") || raw.hasSuffix("呢") || t.range(of: "什麼|怎麼|哪|幾|多|誰|為什麼", options: .regularExpression) != nil else { return false }
         let s = t.replacingOccurrences(of: "^(那麼|那|所以|然後)", with: "", options: .regularExpression)
+        if s.range(of: #"^(說|講|用|花|人口|面積|首都|首府|氣候|天氣|時差|電壓|簽證|匯率|幣別|語言|貨幣|高度|海拔|作者|創辦人|特色|歷史)"#, options: .regularExpression) != nil {
+            return true
+        }
         guard s.range(of: #"^(他|她|它|牠)?(要|可以|能|會|需要|該|應該|是|去|在|還有|有沒有|是不是|怎麼|為什麼|哪|什麼|多|幾|最|大概|大約|平常|有)|^(是)?誰(第一個|最先|最早|發明|寫|畫|唱|設計|建造|創立|蓋|拍|導演|演|說的|做的|贏)"#, options: .regularExpression) != nil else { return false }
-        let c = Everyday.clean(s)
-        return Commonsense.realMentions(c, in: Commonsense.facts).isEmpty && Commonsense.mentions(c, in: Commonsense.howtos).isEmpty
+        return Understanding.frame(s).subject.isEmpty || s.range(of: "^(他|她|它|牠)", options: .regularExpression) != nil
     }
 
-    /// 上一題在說什麼東西（「怎麼煮綠豆湯」→綠豆湯、「我想去露營」→露營、「我手機很慢」→手機）；說「他／她」就找前一個回答裡的人
+    /// 上一題在說什麼東西（「怎麼煮綠豆湯」→綠豆湯、「我想去露營」→露營、「我手機很慢」→手機）；說「他／她」也沿用上一題主詞
     static func topicOf(_ prev: String, message: String, previousAnswer: String?) -> String? {
-        if Talk.clean(message).range(of: "^(那)?(他|她)", options: .regularExpression) != nil, let a = previousAnswer {
-            let people = Commonsense.facts.filter { $0.kind == "人物" }
-            if let m = Commonsense.realMentions(Everyday.clean(a), in: people).min(by: { $0.range.lowerBound < $1.range.lowerBound }) { return m.entity.name }
-            return nil
-        }
         var s = Understanding.frame(prev).subject
         if s.isEmpty || s == Understanding.plain(prev) || s.count > 8 || s.hasPrefix("我") {
             var p = Talk.clean(prev)
@@ -1847,6 +1607,7 @@ public final class EchoEngine {
             p = p.replacingOccurrences(of: #"(怎麼辦|要怎麼做|怎麼做|要注意什麼|注意什麼|在哪裡|在哪|是誰寫的|是誰|是什麼|很慢|好慢|壞了|不見了|好痛|很痛)$"#, with: "", options: .regularExpression)
             s = p
         }
+        s = s.replacingOccurrences(of: #"的?(?:首都|首府|人口|語言|貨幣|面積|高度|海拔|作者|創辦人|主題|內容|結局)(?:是哪裡|是什麼|是誰|是多少|多少)?$"#, with: "", options: .regularExpression)
         guard (1...8).contains(s.count), s != Talk.clean(message), s.range(of: "什麼|怎麼|哪|誰|嗎", options: .regularExpression) == nil,
               s.range(of: "^(很|好|超|真|太|有點|蠻|滿|挺|不)", options: .regularExpression) == nil else { return nil }
         return s
@@ -1966,17 +1727,8 @@ public final class EchoEngine {
             if let g = RuleBook.match(t, #"^(?:那|幫我)?(?:寫|改成|換成)?(?:給|送給)(.{1,6}?)(?:的)?(?:呢)?$"#), lc.subject.contains("生日") {
                 return .rewrite("幫我寫給\(g[0])的生日祝福")
             }
-        case "笑話", "選擇", "自己", "看法":
+        case "笑話", "自己":
             return Talk.followUp(message, kind: lc.kind, last: lc.answer, name: lc.subject).map { .answer($0) }
-        case "list":
-            if let a = Library.listFollowUp(message, list: lc.subject) { return .answer(a) }
-            // 「日本的景點」之後問「人口多少」「首都是哪裡」：問的是那個地方
-            if let g = RuleBook.match(lc.subject, #"^(.{2,6}?)(?:的)?(?:景點|美食|小吃|夜市|名產|好玩的地方)$"#),
-               Commonsense.facts.contains(where: { ["國家", "城市", "地標"].contains($0.kind) && $0.names.contains(g[0]) }),
-               t.count <= 10, t.range(of: "^(那)?(人口|面積|首都|貨幣|語言|天氣|氣候|時差|在哪|位置|有多大|說什麼|用什麼|冬天|夏天|幾點)", options: .regularExpression) != nil {
-                return .rewrite(g[0] + t.replacingOccurrences(of: "^(那|那麼)", with: "", options: .regularExpression))
-            }
-            return nil
         case "author":
             // 「他還寫了什麼」「她是哪裡人」「作者是誰」：代名詞換成作者
             guard !lc.extra.isEmpty, t.count <= 16 else { return nil }
@@ -2074,185 +1826,11 @@ public final class EchoEngine {
                 return .answer("「\(w)」接得好！我想不到「\(w.last!)」開頭的成語了，你贏了 🎉 要再玩一次嗎？說「成語接龍」就可以。")
             }
             if t.range(of: "不玩|結束|算了|不想玩|換別的", options: .regularExpression) != nil { lastLocal = nil; return .answer("好，不玩了～你很厲害！想再玩隨時說「成語接龍」。") }
-        case "fact":
-            // 「我今天被老闆罵」（先接住心情、再給做法）之後說原因、細節（「因為報告寫錯」「他當著大家的面罵」）：
-            // 還是在說心情，照心情的對話接；問句和「說簡單一點」這種追問照原本的方式回答
-            if lc.answer.hasPrefix(Commonsense.hurtLead), !EchoEngine.isQuestion(message), !EchoEngine.isMetaFollowUp(message) {
-                var m = lc
-                m.kind = "mood"; m.subject = lc.extra; m.extra = ""
-                if let r = localFollowUp(message, m) { return r }
-            }
-            // 「你最喜歡哪一首」（剛剛在聊周杰倫）：從代表作挑一個
-            if RuleBook.match(t, #"^(?:那)?你(?:最)?喜歡(?:哪一首|哪首|哪一部|哪部|哪一本|哪本|哪一個|哪個|哪一幅|哪幅)(?:歌|電影|書|作品)?$"#) != nil,
-               let e = Commonsense.facts.first(where: { $0.name == lc.subject }), let works = e.attr("代表作"),
-               let w = RuleBook.match(works, #"([〈《][^〉》]{1,20}[〉》])"#)?[0] {
-                return .answer("如果要我選，我最喜歡\(w)！每次聽到都覺得很有感覺。你呢？你最喜歡哪一個？")
-            }
-            // 「你覺得呢」：主角有我的看法就說
-            if t.range(of: #"^(那)?你(覺得|覺得呢|覺得怎麼樣|覺得如何|的看法|的看法呢|怎麼看|怎麼想)$"#, options: .regularExpression) != nil,
-               let e = Commonsense.facts.first(where: { $0.name == lc.subject }), let v = e.attr("看法") {
-                return .answer("我的看法：" + v + "。")
-            }
-            // 做法清單之後的「最重要的是哪一個」「你覺得呢」「先做哪個」：說第一點，有看法再補上看法
-            let listItems = lc.answer.split(separator: "\n").map(String.init).filter { $0.range(of: #"^[0-9]+\. "#, options: .regularExpression) != nil }
-                .map { $0.replacingOccurrences(of: #"^[0-9]+\. "#, with: "", options: .regularExpression) }
-            let opinion = lc.answer.split(separator: "\n").map(String.init).last(where: { l in
-                !l.isEmpty && l.range(of: #"^[0-9]+\. |^小提醒|^⚠️|可以這樣|：$"#, options: .regularExpression) == nil && l.count >= 10
-                    // 開頭接住心情的那一句不是看法
-                    && l != Commonsense.hurtLead && !l.hasPrefix("辛苦了，身體不舒服") })
-            if !listItems.isEmpty,
-               t.range(of: #"^(那)?(最重要|最關鍵|最有用|最有效|最推薦|最優先|最需要)(的)?(是)?(哪一個|哪個|哪一點|哪點|什麼|哪一步|哪步)?(呢)?$|^(那)?(要)?(先做哪一個|先做哪個|先從哪裡開始|先做什麼|從哪一個開始|從哪個開始|從哪裡開始|從哪開始|第一步是什麼|第一步要做什麼|第一步)(呢)?$|^(那)?你(覺得|覺得呢|覺得怎麼樣|覺得如何|的看法|的看法呢|怎麼看|推薦哪個|推薦哪一個)$"#, options: .regularExpression) != nil {
-                var a = "我覺得最值得先做的是第一點：\(listItems[0])。"
-                if let o = opinion, !o.hasPrefix(listItems[0]) { a += "\n" + o }
-                return .answer(a)
-            }
-            // 做法清單之後的「要怎麼教」「那要怎麼做」：做法就是剛剛那幾步，先從前兩點開始（不要拿整句去上網查）
-            if listItems.count >= 2,
-               t.range(of: #"^(那|所以)?(我)?(要|該|應該)?(怎麼|如何)(教|做|處理|辦|改善|訓練|開始|執行|進行)(牠|他|她|它)?(呢|啊|才好|比較好)?$"#, options: .regularExpression) != nil {
-                return .answer("就是剛剛那幾步，可以先從前兩點開始：\n1. \(listItems[0])\n2. \(listItems[1])\n每天有耐心地做，有新的狀況再跟我說。")
-            }
-            // 「舉個例子」：剛剛的回答裡有「例如…」「像…」就拿出來
-            if t.range(of: #"^(可以|能)?(舉個?|舉一個|給我一個|有沒有)(例子|例)(嗎|呢)?$|^(例子呢|比如說呢|比如呢|像是什麼)$"#, options: .regularExpression) != nil, !lc.answer.isEmpty {
-                let parts = lc.answer.components(separatedBy: CharacterSet(charactersIn: "。；\n")).map { $0.trimmingCharacters(in: .whitespaces) }
-                if let ex = parts.first(where: { $0.contains("例如") || $0.hasPrefix("像") || $0.contains("例句") || $0.contains("比如") }) {
-                    return .answer("舉個例子：" + ex.replacingOccurrences(of: #"^.*?(例如|比如)[，：]?"#, with: "", options: .regularExpression) + "。")
-                }
-                // 「比特幣就是建立在區塊鏈上」：說某個具體的東西「就是」這樣的那一句
-                if let ex = parts.dropFirst().first(where: { p in p.range(of: #"^\S{2,8}?就是"#, options: .regularExpression) != nil }) {
-                    return .answer("舉個例子：" + ex + "。")
-                }
-                if let ex = parts.first(where: { $0.contains("，像") || ($0.contains("：") && $0.contains("、")) }), let r = ex.range(of: "，像") ?? ex.range(of: "：") {
-                    return .answer("舉個例子：" + ex[r.upperBound...] + "。")
-                }
-                if let e = Commonsense.facts.first(where: { $0.name == lc.subject }), let ex = e.attr("例子") { return .answer("舉個例子：" + ex + "。") }
-                return lc.subject.isEmpty ? nil : .rewrite(lc.subject + "的例子")
-            }
-            // 「為什麼」「為什麼不行」：剛剛的回答裡已經有原因（「不會。企鵝不會飛。企鵝的翅膀演化成…」）→ 把原因說出來
-            // 「那要放多少」（上一題「番茄炒蛋要放糖嗎」）：找做法裡講到那樣東西的那一句
-            if t.range(of: #"^(那)?(要)?(放|加)?(多少|幾匙|幾克|多少克|多少量|多少才夠)(呢)?$"#, options: .regularExpression) != nil,
-               let g = RuleBook.match(lc.extra, #"^.{2,8}?(?:要不要|要|可以|需要|該|能)(?:放|加)(.{1,4}?)(?:嗎|呢)?$"#),
-               let line = lc.answer.components(separatedBy: CharacterSet(charactersIn: "。；\n")).first(where: { $0.contains(g[0]) && !$0.hasPrefix("要，") }) ?? lc.answer.components(separatedBy: CharacterSet(charactersIn: "。；\n")).first(where: { $0.contains(g[0]) }) {
-                let clean = line.replacingOccurrences(of: #"^(要，|[0-9]+\.\s*)"#, with: "", options: .regularExpression)
-                return .answer("份量大概是：\(clean)。照自己的口味加減就好。")
-            }
-            // 做法清單之後只問「為什麼」：清單裡的每一點不是原因，不要拿第一點當「因為」
-            if !listItems.isEmpty, t.range(of: #"^(那)?(為什麼|為何|為啥|怎麼說)(要這樣|呢)?$"#, options: .regularExpression) != nil {
-                if let o = opinion, o.count >= 10 { return .answer(o.hasSuffix("。") ? o : o + "。") }
-                return .answer("這幾點是一般比較安全、有效的做法。想知道其中哪一點的原因，跟我說是第幾點；或說「說詳細一點」，我上網幫你找更完整的資料。")
-            }
-            if t.range(of: #"^(那)?(為什麼|為何|為啥|怎麼說|怎麼會)(不是|不行|不會|不能|會|是|這樣|呢)?$"#, options: .regularExpression) != nil, !lc.answer.isEmpty {
-                let parts = lc.answer.components(separatedBy: CharacterSet(charactersIn: "。\n")).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-                let head = parts.first ?? ""
-                let reasons = parts.dropFirst().filter { !$0.hasPrefix(lc.subject + "不") || $0.count > 12 }.filter { $0 != head && !["不會", "不是", "不可以！", "是的", "會！"].contains($0) }
-                if let why = reasons.first(where: { $0.count >= 8 && !($0.hasPrefix(lc.subject) && $0.count < 14) }) {
-                    return .answer("因為\(why)。")
-                }
-                // 主角自己有解釋，關鍵詞出現在剛剛的回答裡（「天空是什麼顏色」→ 藍色 →「為什麼」）
-                if let e = Commonsense.facts.first(where: { $0.name == lc.subject }) {
-                    var best: (Int, String)?
-                    for w in e.whys { for k in w.keys where k.count >= 1 && lc.answer.contains(k) && k.count > (best?.0 ?? 0) { best = (k.count, w.text) } }
-                    if let b = best { return .answer(b.1 + "。") }
-                }
-                // 剛剛的回答裡有「因為…」
-                if let r = lc.answer.range(of: "因為") {
-                    let tail = String(lc.answer[r.lowerBound...].prefix { !"。\n".contains($0) })
-                    if tail.count >= 6 { return .answer(tail + "。") }
-                }
-            }
-            // 「試過重開了」「還是很卡」：剛剛的方法試過沒用 → 下一步
-            if lc.answer.contains("\n1. "), t.count <= 12,
-               t.range(of: #"^(我)?(都)?(試過了|試過|做過了|都試過了|重開了|重開過了|試過重開了|試過重開|還是一樣|還是不行|還是很.{1,4}|沒有用|沒用|沒效|都沒用|還是沒用|還是沒好|還是沒辦法)"#, options: .regularExpression) != nil {
-                return .answer("那些方法都試過還是不行的話，可能是比較根本的問題了：建議找專業的人實際看看（像原廠維修、醫生、獸醫或客服），他們能檢查到我看不到的地方。也可以跟我說「說詳細一點」，我上網幫你找更多方法。")
-            }
-            // 「已經兩天了」：剛剛的回答裡有什麼時候要看醫生
-            if let g = RuleBook.match(t, #"^(?:已經|都|快)?([0-9一二兩三四五六七八九十幾半]+)(天|個禮拜|週|星期|個月|小時|個小時)(?:了)?(?:都)?(?:沒吃|沒好|還沒好|不吃|沒改善)?(?:了)?$"#),
-               let c = lc.answer.components(separatedBy: CharacterSet(charactersIn: "。；\n")).first(where: { $0.contains("醫") }) {
-                let clause = c.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: #"^([0-9]+\.|⚠️|小提醒：)\s*"#, with: "", options: .regularExpression)
-                return .answer("已經\(g[0])\(g[1])了，建議不要再等：\(clause)。")
-            }
-            // 「那台中呢」（上一題「台北到高雄多遠」）：把上一題裡同一類的地方換掉
-            let r0 = message.trimmingCharacters(in: .whitespacesAndNewlines).filter { !"？?。！!～~ ".contains($0) }
-            if !lc.extra.isEmpty, let g = RuleBook.match(r0, #"^(?:那|那麼)?(.{1,8}?)(?:呢|的話呢|的話)$"#) {
-                let x = g[0]
-                let placeKinds: Set<String> = ["城市", "國家", "地標", "動物"]
-                let places = Commonsense.facts.filter { placeKinds.contains($0.kind) }
-                if let xe = places.first(where: { $0.names.contains(x) }) {
-                    var best: (Range<String.Index>, Int)?
-                    for e in places where e.kind == xe.kind || (!["國家", "動物"].contains(e.kind) && !["國家", "動物"].contains(xe.kind)) {
-                        for n in e.names where n.count >= 2 && n != x && !x.contains(n) {
-                            guard let r = lc.extra.range(of: n, options: .backwards) else { continue }
-                            if best == nil || r.lowerBound > best!.0.lowerBound || (r.lowerBound == best!.0.lowerBound && n.count > best!.1) { best = (r, n.count) }
-                        }
-                    }
-                    if let (r, _) = best {
-                        var q = lc.extra
-                        q.replaceSubrange(r, with: x)
-                        if Commonsense.answer(q) != nil { return .rewrite(q) }
-                    }
-                }
-                // 「那喪禮呢」（上一題「結婚要包多少」）：把上一題開頭的主題換掉，換完自己答得出來才算
-                if (2...6).contains(x.count), !EchoEngine.isQuestion(x),
-                   let head = RuleBook.match(lc.extra, #"^(.{2,6}?)(?:要|可以|能|該|是|有|會|怎麼|多少|幾|的)"#)?[0], head != x, !x.contains(head) {
-                    let q = x + lc.extra.dropFirst(head.count)
-                    if Commonsense.answer(q) != nil || Fuzzy.match(q) != nil { return .rewrite(q) }
-                }
-            }
-            // 「誰比較大」「哪個比較高」：比剛剛問的兩個東西
-            if !lc.shown.isEmpty, let g = RuleBook.match(t, #"^(?:那)?(?:誰|哪個|哪一個|哪裡|哪國)(?:比較)?(大|小|高|矮|長|短|多|少|重|輕|遠|近|快|慢)$"#),
-               let a = Commonsense.compareNumbers("\(lc.subject)比\(lc.shown)\(g[0])嗎") {
-                return .answer(a)
-            }
-            if t.range(of: #"^(還有呢|還有嗎|還有別的嗎|還有其他的嗎|然後呢|就這樣嗎|只有這樣嗎|還有沒有)$"#, options: .regularExpression) != nil {
-                return .answer("我知道的重點大概就是這些了。想知道更多，跟我說「說詳細一點」，我上網幫你找更完整的資料。")
-            }
-            // 「我想學日文」→「有推薦的app嗎」：學什麼的推薦
-            if let g = RuleBook.match(t, #"(?:推薦|有什麼|有沒有|哪些|什麼)(?:的|好用的|好的)?(app|App|APP|應用程式|書|教材|課程|網站|頻道|YouTube|youtube)"#) {
-                let base = lc.subject.hasPrefix("學") ? lc.subject : (Commonsense.howtoMentioned(lc.extra) ?? "")
-                if base.hasPrefix("學") {
-                    let thing = ["app", "App", "APP", "應用程式"].contains(g[0]) ? "app" : g[0]
-                    let q = base + "推薦" + thing
-                    if Commonsense.answer(q) != nil { return .rewrite(q) }
-                }
-            }
-            // 剛剛聊到要去哪裡玩（「我想去日本玩」→「要帶多少錢」→「要簽證嗎」）：補上那個地方
-            if let tr = lastTravel, lc.turn - tr.turn <= 6, t.count <= 12,
-               t.range(of: "^(那裡|那邊|當地|那)?(要|需要|有|會|可以|用|說|時差|天氣|物價|治安|小費|插座|插頭|電壓|安全|什麼|哪裡|好玩|好吃)", options: .regularExpression) != nil,
-               t.range(of: "簽證|好玩|景點|貨幣|用什麼錢|語言|說什麼話|時差|插座|插頭|電壓|好吃|美食|小費|天氣|治安|安全嗎|物價", options: .regularExpression) != nil,
-               !Commonsense.facts.contains(where: { $0.kind == "國家" && $0.names.contains(where: { $0.count >= 2 && t.contains($0) }) }) {
-                var q = t
-                for p in ["那裡", "那邊", "當地", "那"] where q.hasPrefix(p) { q.removeFirst(p.count); break }
-                return .rewrite(tr.place + q)
-            }
-            // 「人口多少」「說什麼語言」（上一題在問日本）、「那葡萄呢」（上一題「貓可以吃巧克力嗎」）：補上主題
-            // 本身就是一個完整、自己答得出來的問題（「實支實付是什麼」）：不要跟上一題混在一起
-            let selfContained = Commonsense.answer(message) != nil && t.count >= 4 && t.range(of: "^(那|那麼|所以|還有)", options: .regularExpression) == nil
-            let f = Talk.detailed(message) == nil && !selfContained ? Commonsense.followUp(message, subject: lc.subject, previous: lc.extra) : nil
-            if let f, f.local { return .rewrite(f.text) }
-            // 「搭高鐵要多久」「要放糖嗎」「那台鐵呢」：剛剛的回答裡就有（問「X是什麼」而且自己答得出來的，直接回答 X）
-            // 自己答得出來、又說了剛剛的回答裡沒有的東西（「台灣的夏天幾度」接在「為什麼會有四季」後面）：是新的問題，不從剛剛的回答裡找
-            let newSubject = selfContained && Commonsense.realMentions(Everyday.clean(message), in: Commonsense.facts)
-                .contains { !lc.answer.contains($0.alias) && !lc.answer.contains($0.entity.name) }
-            if !(selfContained && t.range(of: "是什麼|什麼是|什麼意思", options: .regularExpression) != nil), !newSubject,
-               let a = EchoEngine.fromPrevious(message, answer: lc.answer) { return .answer(a) }
-            // 食譜：「可以加洋蔥嗎」——剛剛的做法裡沒有，也可以照自己的口味加
-            if lc.answer.contains("的步驟"), let g = RuleBook.match(t, #"^(?:那)?(?:可以|能|要不要|可不可以|能不能)(?:加|放|用|加點|放點)(.{1,6}?)(?:嗎|呢)?$"#) {
-                return .answer("可以呀！家常菜沒有標準答案，喜歡\(g[0])就加。比較硬、比較耐煮的食材先下鍋炒軟，再照原本的步驟做就好。")
-            }
-            if let c = composeWithRecent(message, now: Date()) { return .rewrite(c) }
-            if let f { return .rewrite(f.text) }
         case "mood":
             // 「是Windows」「要看醫生嗎」：剛剛的回答裡就有
             if let a = EchoEngine.fromPrevious(message, answer: lc.answer) { return .answer(a) }
-            // 「要怎麼辦」：照剛剛說的事給做法（「我失眠了」→ 失眠怎麼辦）
+            // 「要怎麼辦」：給安撫與可行小步驟
             if t.range(of: #"^(那|所以)?(我)?(要|該|應該)?(怎麼辦|怎麼做|如何是好|怎麼處理|怎麼解決|有什麼方法|有什麼辦法|有什麼建議)(呢|啊)?$"#, options: .regularExpression) != nil {
-                let said = [lc.subject, lc.extra] + lc.shown.components(separatedBy: "\u{1}").reversed()
-                for s0 in said where !s0.isEmpty {
-                    let base = s0.replacingOccurrences(of: #"[啦啊喔耶。！!～~]+$"#, with: "", options: .regularExpression)
-                    for ask in [base + "怎麼辦", base.replacingOccurrences(of: #"了$"#, with: "", options: .regularExpression) + "怎麼辦"] where Commonsense.answer(ask) != nil {
-                        return .rewrite(ask)
-                    }
-                }
-                if let h = Commonsense.howtoMentioned(said.joined(separator: "，")) { return .rewrite(h + "怎麼辦") }
                 return .answer(EchoEngine.copingSteps)
             }
             // 「因為報告寫錯」：在說原因，接住它
@@ -2270,7 +1848,7 @@ public final class EchoEngine {
             if nowTurn > 0, Affect.detect(lc.subject) == .worryOther, [.info, .worryOther].contains(Affect.detect(message)), (1...14).contains(t.count), !EchoEngine.isQuestion(message) {
                 let n = lc.shown.components(separatedBy: "\u{1}").count
                 let lines = ["一定很擔心吧。醫生怎麼說？", "你這麼在乎他，他一定感受得到。現在他的狀況穩定嗎？",
-                             "照顧家人的同時，也別忘了照顧自己。你今天有好好吃飯嗎？", "會擔心很正常。有需要的話，可以問我「家人住院我能做什麼」，我們一起想。"]
+                             "照顧家人的同時，也別忘了照顧自己。你今天有好好吃飯嗎？", "會擔心很正常。有需要的話，可以問我「家人住院我能做什麼」，我上網幫你想想辦法。"]
                 return .answer(lines[n % lines.count])
             }
             // 剛剛說考試考砸了，接著說科目（「數學」）
@@ -2280,8 +1858,8 @@ public final class EchoEngine {
             if lastEchoAsked || (nowTurn > 0 && nowTurn - lc.turn <= 2 && Affect.detect(message) == .info), (1...12).contains(t.count), !EchoEngine.isQuestion(message), Talk.chat(message) == nil, Talk.detailed(message) == nil,
                // 開心的事（「我考上研究所了」→「台大」）交給回答我問題的那一段
                ![.goodNews, .proudEffort, .happy, .excitedPlan, .hope].contains(Affect.detect(lc.subject)),
-               // 沒被問、自己就答得出來的（「睡不好」）照一般問題處理
-               lastEchoAsked || Commonsense.answer(message) == nil,
+               // 沒被問、而且本身是在問做法／醫療問題時照一般問題處理
+               lastEchoAsked || (!EchoEngine.practical(message) && !EchoEngine.asksHealthInfo(message)),
                !t.contains("你"),
                // 帶著新的事件或心情（「剛剛奶奶住院了」「我考上了」）是新的話題，不是補充
                ![.grief, .sick, .worryOther, .goodNews, .crisis, .proudEffort, .excitedPlan, .happy, .hope, .thanks, .greeting, .farewell,
@@ -2296,61 +1874,6 @@ public final class EchoEngine {
                 let lines = ["原來是這樣……難怪你會這麼難受。", "嗯，我在聽。", "我懂，這真的不容易。", "聽起來真的很辛苦。"]
                 let asks = ["後來呢？", "你那時候心裡怎麼想？", "現在感覺有好一點嗎？", "想聽聽我的建議嗎？跟我說「我該怎麼辦」就可以。"]
                 return .answer(lines[n % lines.count] + asks[n % asks.count])
-            }
-        case "recommend":
-            // 「你覺得呢」「你最推薦哪一個」：說最推薦的那一個
-            if !lc.extra.isEmpty, t.range(of: #"^(那)?(你覺得呢|你覺得|你推薦哪個|你推薦哪一個|你最推薦哪一個|你最推薦哪個|哪一個最好|哪個最好|你選哪個|你會選哪個)(呢)?$"#, options: .regularExpression) != nil {
-                return .answer("我最推薦的是\(lc.extra)" + (lc.extra.hasSuffix("。") ? "" : "。"))
-            }
-            // 「很好看」「超好聽」（不是問句）：在說推薦的東西很棒
-            if t.range(of: #"^(真的|對啊)?(很|超|好|蠻|滿|真的很)(好看|好聽|好玩|好吃|讚|棒)(耶|欸|喔|啊|呀)?$"#, options: .regularExpression) != nil {
-                return .answer("對吧！你最喜歡哪一個？想要類似的，跟我說「還有嗎」，我再推薦幾個。")
-            }
-            // 「這本在講什麼」「那部電影的內容是什麼」：問的是剛剛最推薦的那一個
-            if let title = RuleBook.match(lc.extra, "《(.{1,20}?)》")?.first,
-               t.range(of: #"^(那|所以)?(這|那|你說的那|你推薦的那)(本|部|首|個|齣|款)(書|電影|歌|片|劇|小說|動畫|遊戲)?(的)?(在)?(講|說|是|內容|故事|劇情|大綱)(什麼|啥|在講什麼|是什麼)?(的)?(呢|啊|嗎)?$"#, options: .regularExpression) != nil {
-                return .rewrite(title + "在講什麼")
-            }
-            if !lc.extra.isEmpty, t.range(of: #"^(真的)?(好看|好聽|好玩|好吃|值得看|值得讀|推薦)(嗎)?$"#, options: .regularExpression) != nil {
-                return .answer("真的推薦！我最推薦的是\(lc.extra)" + (lc.extra.hasSuffix("。") ? "" : "。"))
-            }
-            // 「還有呢」「還有別的嗎」「換幾個」：推薦剛剛沒講到的
-            // 「要溫馨一點的」「適合跟家人看的」「想吃清淡的」「預算一百」：同一類裡換一種
-            let refine: [(String, String)] = ["電影", "書", "動畫", "恐怖片", "愛情片", "動作片", "喜劇片", "溫馨電影", "家庭電影"].contains(lc.subject)
-                ? [("溫馨", "溫馨電影"), ("感人", "溫馨電影"), ("療癒", "溫馨電影"), ("暖心", "溫馨電影"), ("家人", "家庭電影"), ("全家", "家庭電影"), ("小孩", "家庭電影"), ("闔家", "家庭電影"), ("爸媽", "家庭電影")]
-                : (["晚餐", "早餐", "宵夜", "清淡晚餐", "不用煮的晚餐", "便宜晚餐"].contains(lc.subject)
-                   ? [("清淡", "清淡晚餐"), ("不要辣", "清淡晚餐"), ("不辣", "清淡晚餐"), ("健康", "清淡晚餐"), ("不用煮", "不用煮的晚餐"), ("懶得煮", "不用煮的晚餐"), ("不想煮", "不用煮的晚餐"),
-                      ("便宜", "便宜晚餐"), ("預算", "便宜晚餐"), ("省錢", "便宜晚餐"), ("一百", "便宜晚餐"), ("100", "便宜晚餐")]
-                   : (["甜點", "健康甜點"].contains(lc.subject) ? [("健康", "健康甜點"), ("低卡", "健康甜點"), ("不會胖", "健康甜點"), ("不胖", "健康甜點"), ("少糖", "健康甜點"), ("無糖", "健康甜點")] : []))
-            // 「周杰倫的」（剛剛推薦歌）：那個歌手的歌
-            if ["音樂", "英文歌", "周杰倫的歌"].contains(lc.subject), let g = RuleBook.match(t, #"^(?:那)?(?:有沒有)?(.{1,8}?)的(?:歌)?(?:呢|嗎)?$"#),
-               let a = Commonsense.answer("推薦" + g[0] + "的歌") {
-                lastLocal = LocalContext(kind: "recommend", subject: g[0] + "的歌", extra: lc.extra, shown: a, turn: lc.turn)
-                return .answer(a)
-            }
-            if t.count <= 16, let g = refine.first(where: { t.contains($0.0) }), let a = Commonsense.answer("推薦" + g.1) {
-                lastLocal = LocalContext(kind: "recommend", subject: g.1, extra: lc.extra, shown: a, turn: lc.turn)
-                return .answer(a)
-            }
-            if !lc.subject.isEmpty, t.range(of: #"^(我)?(都)?(看過了|讀過了|看過|讀過|聽過了|吃過了|玩過了|去過了)$|^換一(本|部|首|家|款|個)$"#, options: .regularExpression) != nil,
-               let a = Commonsense.recommendMore(lc.subject, shown: lc.shown) {
-                return .answer(a)
-            }
-            if !lc.subject.isEmpty, t.range(of: #"^(還有|還有呢|還有別的嗎|還有其他的嗎|還有嗎|有別的嗎|其他的呢|別的呢|換一個|換幾個|再推薦|再推薦幾個|再來幾個|再多一點|還有沒有)$"#, options: .regularExpression) != nil,
-               let a = Commonsense.recommendMore(lc.subject, shown: lc.shown) {
-                return .answer(a)
-            }
-            if let g = RuleBook.match(t, #"^(?:那|那麼|還有)?(電影|書|動畫|音樂|歌|遊戲|影集|電視劇|景點|運動|韓劇|日劇|英文歌|恐怖片|愛情片|動作片|喜劇片)(?:呢|的話呢|的話)?$"#) {
-                return .rewrite("推薦" + g[0])
-            }
-            // 「有沒有好笑一點的」「恐怖的呢」：同一類裡換一種
-            if lc.subject == "電影" || ["恐怖片", "愛情片", "動作片", "喜劇片"].contains(lc.subject) {
-                let genres: [(String, String)] = [("好笑", "喜劇片"), ("搞笑", "喜劇片"), ("輕鬆", "喜劇片"), ("喜劇", "喜劇片"), ("恐怖", "恐怖片"), ("鬼", "恐怖片"),
-                                                  ("驚悚", "恐怖片"), ("愛情", "愛情片"), ("浪漫", "愛情片"), ("甜", "愛情片"), ("動作", "動作片"), ("刺激", "動作片"), ("打鬥", "動作片")]
-                if t.count <= 14, let g = genres.first(where: { t.contains($0.0) }) { return .rewrite("推薦" + g.1) }
-            }
-            if t.range(of: "^(為什麼|為何|為啥|怎麼說)(推薦)?(這部|這個|這本|這首|它|這)?$|^(那)?你(覺得呢|覺得怎麼樣|覺得哪個好|覺得哪個最好|推薦哪個|最推薦哪個|最推薦哪一個|會選哪個|選哪個|最喜歡哪個|最喜歡哪一個)$", options: .regularExpression) != nil, !lc.extra.isEmpty {
-                return .answer("我最推薦的是\(lc.extra)")
             }
         default: break
         }
@@ -2453,7 +1976,7 @@ public final class EchoEngine {
         var t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         // 結尾的客套話、重複的標點只是口氣（「搬家要注意什麼，謝謝」「…？？」「…，快告訴我」）
         for _ in 0..<2 {
-            t = t.replacingOccurrences(of: #"[，,？?。.!！\s]*[，,]\s*(謝謝|謝啦|拜託|急|快告訴我|我不太懂)$"#, with: "", options: .regularExpression)
+            t = t.replacingOccurrences(of: #"[，,？?。.!！\s]*[，,？?。.!！]\s*(謝謝|謝啦|拜託|急|快告訴我|我不太懂)$"#, with: "", options: .regularExpression)
             while let l = t.last, "～~!！。…".contains(l), t.count > 1 { t.removeLast() }
             // 「你是誰～？」「好嗎!?」：問號前面的口氣符號拿掉
             t = t.replacingOccurrences(of: #"[～~!！。…]+([？?]+)$"#, with: "$1", options: .regularExpression)
@@ -2598,6 +2121,16 @@ public final class EchoEngine {
         return t.count >= 2
     }
 
+    /// 具體物品／電器／寵物／突發身體或旁人緊急狀況，優先交由聯網思考引擎找實際解決辦法
+    static func practicalTrouble(_ text: String) -> Bool {
+        guard !addressedToMe(text), !explicitFortune(text),
+              text.range(of: "想死|不想活|自殺|輕生|好難過|好痛苦", options: .regularExpression) == nil else { return false }
+        if text.range(of: #"^(看到|遇到|路上|旁邊)?有人.{0,12}(抽筋|倒地|昏倒|過敏|起疹|呼吸困難|胸口|流很多血|受傷|窒息|噎到)"#, options: .regularExpression) != nil {
+            return true
+        }
+        return text.range(of: "壞了|好卡|很卡|熄火|雜音|發霉|堵住|漏水|斷線|過敏|不吃|一直吐|拉肚子|被.{0,2}偷|偷走|被騙|不見了|亮了|變黃|太硬|太苦|還沒熟|敏感|流眼淚|一直在叫|冒冷汗|抽筋|倒地|講話不清楚|起疹|呼吸困難|胸口很痛|流很多血|吃到|被打槍|押金|蚊子|蟑螂|胎壓|馬桶|健保卡|重開機|忘記密碼|當機|閃退|連不上|打不開|太鹹|太辣|燒焦|黏鍋|凍傷|燙傷|扭傷|落枕|吃了很多藥|不好好吃飯|工作丟給我|弄丟|不冷|不涼|發不動|很吵|會叫|有異音|漏電|跳電|結霜|關不上|脖子.{0,3}痛", options: .regularExpression) != nil
+    }
+
     /// 疾病、法律問題（就算句子裡有「我」也要上網查），但「我今年會不會離婚」這種是在問命
     static func healthOrLegal(_ raw: String) -> Bool {
         guard WebStrategy.isHealth(raw) || WebStrategy.isLegal(raw) else { return false }
@@ -2626,7 +2159,7 @@ public final class EchoEngine {
         if t.range(of: "有用嗎|有沒有用|有效嗎|有沒有效|有幫助嗎|是真的嗎|正常嗎", options: .regularExpression) != nil { return true }
         let rules = t.range(of: "請假|事假|病假|特休|扣薪|扣錢|違法|合法|規定|勞基法|罰|繳稅|要繳|補助|津貼|申請|怎麼算|怎麼計算", options: .regularExpression) != nil
         if t.contains("我") && !rules { return false }
-        return Commonsense.answer(t) != nil || Fuzzy.match(t) != nil
+        return rules || EchoEngine.worldQuestion(t) || EchoEngine.practical(t) || EchoEngine.asksHealthInfo(t)
     }
 
     static func myTopic(_ raw: String) -> String? {
@@ -2842,9 +2375,18 @@ public final class EchoEngine {
         return chatReply(text, L, ctx: ctx, palace: palace, turns: history.count) { t, src, pal in done(t, src, nil, pal, nil, nil, nil, nil) }
     }
 
-    /// 資料庫的條目真的是在講問的那個東西：問「五行是什麼」不能答「五行局」（名字要整個出現在問題裡）
+    /// 資料庫的條目真的是在講問的那個東西：問「五行是什麼」不能答「五行局」，且天文行星問題不攔截成紫微星曜／七政四餘
     static func kbFits(_ e: KnowledgeBase.Entry, _ text: String) -> Bool {
-        ([e.title] + e.aliases).contains { $0.count >= 2 && text.contains($0) }
+        guard ([e.title] + e.aliases).contains(where: { $0.count >= 2 && text.contains($0) }) else { return false }
+        let ambiguous: Set<String> = ["太陽", "太陰", "格局", "桃花", "節氣", "閏月", "水星", "金星", "火星", "木星", "土星"]
+        let isAmbiguous = ambiguous.contains(e.title) || e.aliases.contains(where: { ambiguous.contains($0) })
+        let astroScience = text.range(of: "太陽系|行星|天文|衛星|公轉|自轉|銀河|恆星|氣溫|表面溫度|距離|多大|幾顆", options: .regularExpression) != nil
+        if isAmbiguous || (["紫微星曜", "七政四餘", "二十八宿"].contains(e.cat) && astroScience) {
+            let manticCtx = text.range(of: "紫微|斗數|星曜|命宮|夫妻宮|官祿宮|財帛宮|八字|四化|化祿|化權|化科|化忌|七政|四餘|算命|命盤|流年|大運|十二宮", options: .regularExpression) != nil
+                || text.hasPrefix("查")
+            return manticCtx && !astroScience
+        }
+        return true
     }
 
     /// 用別人的生日推算，稱呼換成「你老公」「你媽媽」……

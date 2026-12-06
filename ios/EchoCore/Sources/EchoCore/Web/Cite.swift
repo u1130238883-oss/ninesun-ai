@@ -9,10 +9,73 @@ import Foundation
 public enum Cite {
     public static let maxQuote = 14
 
+    private static let faqPrefixRegex = try! NSRegularExpression(
+        pattern: #"^(?:常見問題[：:\s]*|(?:\d+\s*[.:：．]\s*)?(?:[QqAa]\s*\d*\s*[.:：．、]\s*)+|[問答問題解答]\s*[：:]\s*)"#
+    )
+
+    /// 去掉常見問題開頭的「Q1:」「A.」「3. A.」「常見問題」等前綴
+    public static func stripFAQPrefix(_ s: String) -> String {
+        var cur = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        for _ in 0..<3 {
+            let ns = cur as NSString
+            guard let m = faqPrefixRegex.firstMatch(in: cur, range: NSRange(location: 0, length: ns.length)),
+                  m.range.location == 0, m.range.length > 0 else { break }
+            cur = ns.substring(from: m.range.length).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return cur
+    }
+
+    /// 避免在數字或括號引號中間切斷：拿掉不成對的引號與括號，並從尾端移除未閉合括號的殘片
+    static func balancePairs(_ s: String) -> String {
+        var chars = Array(s)
+        let pairs: [(Character, Character)] = [("「", "」"), ("『", "』"), ("（", "）"), ("(", ")")]
+        // 若尾端開了一個括號或引號卻沒關起來（截斷造成的殘片），直接從最後一個未閉合開頭截斷（前提是前面還有內容）
+        for (open, close) in pairs {
+            var stack: [Int] = []
+            for (idx, c) in chars.enumerated() {
+                if c == open { stack.append(idx) }
+                else if c == close, !stack.isEmpty { stack.removeLast() }
+            }
+            if let lastOpen = stack.last, lastOpen >= 4, open == "（" || open == "(" {
+                chars = Array(chars[..<lastOpen])
+            }
+        }
+        // 再清掉剩餘不成對的開／關符號
+        var drop = Set<Int>()
+        for (open, close) in pairs {
+            var stack: [Int] = []
+            for (idx, c) in chars.enumerated() {
+                if c == open { stack.append(idx) }
+                else if c == close {
+                    if stack.isEmpty { drop.insert(idx) } else { stack.removeLast() }
+                }
+            }
+            for idx in stack { drop.insert(idx) }
+        }
+        if drop.isEmpty { return String(chars).trimmingCharacters(in: CharacterSet(charactersIn: "，、：:；,. ")) }
+        let rebuilt = String(chars.enumerated().compactMap { drop.contains($0.offset) ? nil : $0.element })
+        return rebuilt.trimmingCharacters(in: CharacterSet(charactersIn: "，、：:；,. "))
+    }
+
+    /// 判斷句子本身是不是把問題重唸一遍、沒有真正給出答案
+    public static func isQuestionEcho(_ s: String) -> Bool {
+        let t = stripFAQPrefix(s).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return true }
+        if t.hasSuffix("？") || t.hasSuffix("?") || t.hasSuffix("嗎") { return true }
+        let echoHeads = ["什麼是", "何謂", "一次看懂", "一篇看懂", "一次搞懂", "秒懂", "懶人包"]
+        let ansCues = ["是指", "指的是", "是一種", "是一個", "是一門", "為一種", "簡稱", "又稱", "全稱", "代表", "象徵", "意味著"]
+        if echoHeads.contains(where: { t.hasPrefix($0) }) && (t.count < 28 || !ansCues.contains(where: { t.contains($0) })) {
+            return true
+        }
+        return false
+    }
+
     /// 從一句話裡取出最重要的一小段（包含關鍵詞的那一段，最多 14 個字）
     public static func fragment(_ sentence: String, focus: [String]) -> String {
         var s = sentence.replacingOccurrences(of: #"\[[^\]]*\]|（[^）]*）|\([^)]*\)"#, with: "", options: .regularExpression)
-        s = s.trimmingCharacters(in: .whitespaces)
+        s = stripFAQPrefix(s)
+        s = balancePairs(s)
+        guard !s.isEmpty, !isQuestionEcho(s) else { return "" }
         let chars = Array(s)
         guard !chars.isEmpty else { return "" }
         // 關鍵詞出現的位置
@@ -29,26 +92,67 @@ public enum Cite {
         if focusLen < maxQuote { start = max(start, pos + focusLen - (maxQuote - 1)) }
         // 數字的一部分（「1,234,567」的「890」）：不要從數字中間開始
         func inNumber(_ k: Int) -> Bool { k >= 0 && k < chars.count && (chars[k].isNumber || chars[k] == "," || chars[k] == ".") }
-        while start > 0, start < pos, inNumber(start - 1), inNumber(start) { start += 1 }
-        var out = ""
-        var i = start
-        while i < chars.count && out.count < maxQuote {
-            let c = chars[i]
-            if "。；！？!?".contains(c) { break }
-            // 「149,597,870」裡的逗號不是子句的分隔
-            if "，,".contains(c) && out.count >= 6 && !(c == "," && inNumber(i - 1) && inNumber(i + 1)) { break }
-            out.append(c)
-            i += 1
+        while start > 0, inNumber(start - 1), inNumber(start) { start += 1 }
+        // 也不要從未閉合的下引號或開引號正中間截到壞掉
+        while start > 0 && start < chars.count && "，、：:；,.」』）)".contains(chars[start]) { start += 1 }
+
+        func extract(from st: Int) -> (out: String, nextIdx: Int) {
+            var out = ""
+            var i = max(0, min(st, chars.count))
+            while i < chars.count && out.count < maxQuote {
+                let c = chars[i]
+                if "。；！？!?".contains(c) { break }
+                // 「149,597,870」裡的逗號不是子句的分隔
+                if "，,".contains(c) && out.count >= 6 && !(c == "," && inNumber(i - 1) && inNumber(i + 1)) { break }
+                out.append(c)
+                i += 1
+            }
+            return (out, i)
         }
-        let trimmed = out.trimmingCharacters(in: CharacterSet(charactersIn: "，、：:；,. "))
+
+        let (out, i) = extract(from: start)
+        let trimmed = balancePairs(out)
         // 字數到了、句子還沒講完：加「…」，不要讓人以為原文就是這樣（「瑞利散…」）；連「…」在內不超過 14 個字
         if out.count >= maxQuote, i < chars.count, !"。；！？!?，,、".contains(chars[i]) {
             var cut = String(out.prefix(maxQuote - 1))
-            // 拿掉的那個字還是數字：不要停在數字中間（「1,234,5…」），整個數字一起拿掉
-            if let dropped = out.last, dropped.isNumber || dropped == "," || dropped == "." {
-                while let l = cut.last, l.isNumber || l == "," || l == ".", cut.count > 6 { cut.removeLast() }
+            var droppedNum = false
+            // 拿掉的那個字或後一個字是數字（或前一個是科學記號負號）：不要停在數字中間（「8,84…」或「五座 8…」）
+            if inNumber(i) || inNumber(i - 1) || (out.last.map { $0.isNumber || $0 == "," || $0 == "." } ?? false) {
+                droppedNum = true
+                while let l = cut.last, l.isNumber || l == "," || l == "." || l == "-" {
+                    cut.removeLast()
+                }
             }
-            return cut.trimmingCharacters(in: CharacterSet(charactersIn: "，、：:；,. ")) + "…"
+            // 若在「為 299,792,458」前切掉數字，拿掉尾端懸空的「為／約／是／達」
+            if droppedNum {
+                while let l = cut.last, "為約是達於：: ".contains(l), cut.count > 2 { cut.removeLast() }
+                // 若被切掉後只剩懸空半句，而後方數個字內有完整數字片語（如「299,792,458公尺」），改從數字所在子句／片語起取
+                if cut.count < 5 {
+                    let tailSlice = Array(chars[max(start, i - 13)..<chars.count])
+                    if let dOff = tailSlice.firstIndex(where: { $0.isNumber }) {
+                        var ns = max(start, i - 13) + dOff
+                        while ns > 0 && ns > max(start, i - 13) + dOff - 3 && !"，；：。、,;:「（ ".contains(chars[ns - 1]) {
+                            if "為約是達高長寬深重達".contains(chars[ns - 1]) { break }
+                            ns -= 1
+                        }
+                        let alt = extract(from: ns)
+                        let altClean = balancePairs(alt.out)
+                        if altClean.count >= 4 {
+                            if alt.out.count >= maxQuote, alt.nextIdx < chars.count, !"。；！？!?，,、".contains(chars[alt.nextIdx]) {
+                                var ac = String(alt.out.prefix(maxQuote - 1))
+                                if inNumber(alt.nextIdx) || inNumber(alt.nextIdx - 1) {
+                                    while let l = ac.last, l.isNumber || l == "," || l == "." { ac.removeLast() }
+                                }
+                                let res = balancePairs(ac)
+                                return res.isEmpty ? "" : res + "…"
+                            }
+                            return altClean
+                        }
+                    }
+                }
+            }
+            cut = balancePairs(cut)
+            return cut.isEmpty ? "" : cut + "…"
         }
         return trimmed
     }
@@ -59,22 +163,41 @@ public enum Cite {
         return f.isEmpty ? "" : "「\(f)」（\(host)）"
     }
 
-    /// 說明題的主要回答：引一整句（最多 limit 字，被切斷時加「…」），去掉「[4]」這類註腳
+    /// 說明題的主要回答：引一整句（最多 limit 字，被切斷時加「…」），去掉「[4]」這類註腳與 FAQ 前綴
     public static func whole(_ sentence: String, host: String, limit: Int = 80) -> String {
-        let s = sentence.replacingOccurrences(of: #"\[[^\]]{1,8}\]"#, with: "", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return s.isEmpty ? "" : "「\(WebSearch.clip(s, limit))」（\(host)）"
+        var s = sentence.replacingOccurrences(of: #"\[[^\]]{1,8}\]"#, with: "", options: .regularExpression)
+        s = stripFAQPrefix(s).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty, !isQuestionEcho(s) else { return "" }
+        let clipped = WebSearch.clip(s, limit)
+        let balanced = clipped.hasSuffix("…")
+            ? balancePairs(String(clipped.dropLast())) + "…"
+            : balancePairs(clipped)
+        guard !balanced.isEmpty, balanced != "…" else { return "" }
+        return "「\(balanced)」（\(host)）"
     }
 
     /// 做法的一步：看得懂的一整個動作（「綠豆洗淨，泡水 2 小時。」），太長的取到前一個「，」，再長才切並加「…」
     public static func step(_ s: String, limit: Int = 40) -> String {
-        let t = s.replacingOccurrences(of: #"\[[^\]]{1,8}\]"#, with: "", options: .regularExpression).trimmingCharacters(in: .whitespaces)
-        guard t.count > limit else { return t }
-        let head = String(t.prefix(limit))
-        if let cut = head.lastIndex(where: { "，。；,;".contains($0) }), head.distance(from: head.startIndex, to: cut) >= 8 {
-            return String(head[..<cut]) + "…"
+        var t = s.replacingOccurrences(of: #"\[[^\]]{1,8}\]"#, with: "", options: .regularExpression)
+        t = stripFAQPrefix(t).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty, !isQuestionEcho(t) else { return "" }
+        let chars = Array(t)
+        func inNumber(_ k: Int) -> Bool { k >= 0 && k < chars.count && (chars[k].isNumber || chars[k] == "," || chars[k] == ".") }
+        guard chars.count > limit else { return balancePairs(t) }
+        var head = String(chars.prefix(limit))
+        if let cut = head.lastIndex(where: { "，。；,;".contains($0) }),
+           head.distance(from: head.startIndex, to: cut) >= 8 {
+            let cutPos = head.distance(from: head.startIndex, to: cut)
+            if !(chars[cutPos] == "," && inNumber(cutPos - 1) && inNumber(cutPos + 1)) {
+                let b = balancePairs(String(head[..<cut]))
+                return b.isEmpty ? "" : b + "…"
+            }
         }
-        return head + "…"
+        if inNumber(limit) || inNumber(limit - 1) {
+            while let l = head.last, l.isNumber || l == "," || l == "." { head.removeLast() }
+        }
+        let b = balancePairs(head)
+        return b.isEmpty ? "" : b + "…"
     }
 
     /// 問答網站、論壇、內容農場、轉貼站：除非沒有別的資料，不然不用

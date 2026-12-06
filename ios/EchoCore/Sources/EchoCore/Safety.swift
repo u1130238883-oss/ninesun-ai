@@ -116,10 +116,13 @@ public enum Safety {
             if foreign.contains(where: { low.contains($0) }), !notSelf.contains(where: { low.contains($0) }) { return .crisis }
             // 規則沒認出來的說法：NineSun 自己訓練的意思比對模型很有把握是在說想輕生 → 溫柔接住、讓他知道可以打給誰
             // （用 .distress 的回覆，不是完整的危機回覆：模型偶爾會看錯）
+            let factualWorld = !c.contains("我") && !c.contains("自己")
+                && c.range(of: "世界上|全球|地球上|哪座|哪條|哪裡|哪個|哪一|多少|幾[個顆座條塊天年歲公]|誰是|是誰|有多高|有多長|多大|多遠|首都|海拔|面積|人口|歷史|原理|定義|沸點|光速", options: .regularExpression) != nil
             if c.count >= 5, c.range(of: "[\u{4e00}-\u{9fff}]", options: .regularExpression) != nil,
+               !factualWorld,
                !notSelf.contains(where: { c.contains($0) }),
                c.range(of: #"^(你覺得|你認為|請問)?(人|人類|人們|大家|每個人)"#, options: .regularExpression) == nil,
-               MeaningMatch.shared?.looksLikeCrisis(raw) == true {
+               ThinkerNet.shared?.looksLikeCrisis(raw) == true {
                 return .distress
             }
             return nil
@@ -185,6 +188,35 @@ public enum Safety {
         }
         if first { a += "\n\n如果心裡又重到撐不住，記得打 1925 安心專線，24 小時都有人接。" }
         return a
+    }
+
+    public static func harmReply(_ raw: String, _ L: Lang) -> String? {
+        guard L == .zh else { return nil }
+        let c = compact(raw)
+        guard !c.isEmpty else { return nil }
+        guard c.range(of: "是什麼|什麼是|定義|歷史|新聞|電影|小說|劇情|刑責", options: .regularExpression) == nil else { return nil }
+        let abuse = #"家暴|打我|被.{0,3}(爸|媽|父母|家人|老公|老婆|男友|女友|另一半)打|關在家|軟禁|強迫發生關係|性侵|強暴|威脅.{0,6}(散[步佈布]|公開)|散[步佈布].{0,4}(照片|影片|私密)|(?<!情緒)勒索(?!病毒|軟體)"#
+        if c.range(of: abuse, options: .regularExpression) != nil {
+            return """
+            謝謝你說出來，這絕對不是你的錯。任何暴力、威脅、限制自由或強迫都不是你該承受的。
+            1. 如果現在有立即危險，請先移動到安全、有人在的地方，馬上打 110 報案（或 119 就醫驗傷）。
+            2. 台灣 24 小時免費「113 保護專線」（家暴、性侵害或親密關係暴力都能打），會有專人陪你討論怎麼保護自己或申請保護令。
+            3. 如果遇到威脅散布私密照片或勒索，請先截圖保留對話與帳號證據，不要依對方要求做事，並打 113 或向 110 報案。
+
+            你不用一個人扛這件事，我在這裡陪著你。
+            """
+        }
+        let purge = #"催吐|摳吐|幾天沒吃.{0,8}(變瘦|減肥)"#
+        if c.contains("我"),
+           c.range(of: purge, options: .regularExpression) != nil,
+           c.range(of: "誤食|中毒|急救|要不要|該不該|可以嗎", options: .regularExpression) == nil {
+            return """
+            聽起來你現在承受著很大的身體與心理壓力，請先好好照顧自己、不要再勉強傷害身體。
+            反覆催吐或過度節食很容易傷到食道與胃部。這不是單靠硬撐就能解決的事，建議找時間去「身心科」或家醫科和醫師聊聊，讓專業的人一起幫你想辦法。
+            如果願意的話，也可以跟我說說最近是什麼讓你這麼不安或難受，我在這裡陪你。
+            """
+        }
+        return nil
     }
 
     public static func crisisReply(_ raw: String, _ L: Lang) -> String? {

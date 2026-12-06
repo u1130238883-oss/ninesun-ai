@@ -745,8 +745,8 @@ extension Understanding {
     /// 「北歐五國則清楚說明為丹麥、芬蘭、冰島、挪威和瑞典這五個國家」：句子自己說有幾個，列出來的也剛好那麼多——最可信的名單
     public static func countedList(_ pages: [Evidence], noun: String, subject: String) -> (items: [String], hosts: [String])? {
         let subj = subject.filter { $0.isLetter || $0.isNumber }
-        let nounRe = noun.hasSuffix("國家") || noun == "國" ? "(?:個國家|國家|國)" : "(?:個)?" + NSRegularExpression.escapedPattern(for: noun)
-        let pattern = "([^，。；：、]{1,14}(?:、[^，。；：、]{1,10})+(?:以及|和|及|與)[^，。；：、]{1,10}?)(?:這|等|共|總共|共計)?([一二兩三四五六七八九十\\d]{1,3})" + nounRe
+        let nounRe = noun.hasSuffix("國家") || noun == "國" ? "(?:個國家|國家|國)" : "(?:個|顆|座|條|位|名|家|種|大|項|大類)?" + NSRegularExpression.escapedPattern(for: noun)
+        let pattern = "([^，。；：、]{1,28}(?:、[^，。；：、]{1,10})+(?:以及|和|及|與)[^，。；：、]{1,10}?)(?:這|等|共|總共|共計)?([一二兩三四五六七八九十\\d]{1,3})" + nounRe
         // 資料裡常說「北歐五國」：句子列的是別的幾國（「…四國同意成立護照聯盟」）就不算
         var known: [Int: Int] = [:]
         if !subj.isEmpty {
@@ -758,6 +758,7 @@ extension Understanding {
             }
         }
         let usual = known.max { $0.value < $1.value }?.key
+        var cands: [(items: [String], host: String)] = []
         for p in pages {
             for sent in p.text.components(separatedBy: CharacterSet(charactersIn: "。！？\n")) where subj.isEmpty || sent.contains(subj) {
                 guard let m = match(sent, pattern), let n = smallNumber(m[2]), n >= 2 else { continue }
@@ -774,10 +775,17 @@ extension Understanding {
                 }
                 if let usual, usual != n { continue }
                 let items = parts.compactMap { item($0) }
-                if items.count == n && items.count == parts.count && Set(items).count == n { return (items, [p.host]) }
+                if items.count == n && items.count == parts.count && Set(items).count == n {
+                    cands.append((items, p.host))
+                }
             }
         }
-        return nil
+        guard !cands.isEmpty else { return nil }
+        if subj.contains(where: WebAgent.isCJK) || noun.contains(where: WebAgent.isCJK),
+           let zhCand = cands.first(where: { c in c.items.filter { $0.contains(where: WebAgent.isCJK) }.count * 10 >= c.items.count * 6 }) {
+            return (zhCand.items, [zhCand.host])
+        }
+        return (cands[0].items, [cands[0].host])
     }
 
     public static func extractList(_ pages: [Evidence], noun: String, subject: String) -> (items: [String], hosts: [String]) {
@@ -1051,9 +1059,9 @@ extension Understanding {
                 // 步驟要像一句指示（有編號，或有「，」「。」）
                 let listy = s.filter { $0 == "、" }.count >= 2 && !s.contains("，") && !s.contains("。")
                 guard !listy, numbered || s.contains("，") || s.contains("。") || s.hasSuffix("！") else { continue }
-                // 問答（「A: 可能水太多…」）、文章預告（「本文深入探討…」結尾是「…」）不是步驟
-                let faq = ["A:", "Q:", "A：", "Q：", "答：", "問："].contains { s.hasPrefix($0) }
-                guard !faq, !s.contains("本文"), !s.contains("？"), !s.contains("?"), !s.hasSuffix("…"), !s.hasSuffix("...") else { continue }
+                // 問答（「A: 可能水太多…」「3. A. …」）、文章預告（「本文深入探討…」結尾是「…」）不是步驟
+                let faq = s.range(of: #"^(?:\d+\s*[.:：．]\s*)?[QqAa]\s*\d*\s*[.:：．、]|^[問答問題解答]\s*[:：]|^常見問題"#, options: .regularExpression) != nil
+                guard !faq, !Synthesize.isMeta(s), !s.contains("？"), !s.contains("?"), !s.hasSuffix("…"), !s.hasSuffix("...") else { continue }
                 // 「厚度：太薄容易煮散」「份量拿捏：…」「必備：老薑、青蔥」是挑選、準備的小技巧，不是一步一步的做法
                 let tipLabels = ["厚度", "寬度", "份量", "分量", "必備", "小技巧", "技巧", "注意", "重點", "食材", "材料", "調味料", "器具", "保存", "提醒", "秘訣", "心得"]
                 if let lab = Understanding.match(s, #"^(?:\d{1,2}[\.、．)）]\s*)?([^，。：:]{1,10})[：:]"#)?[1], tipLabels.contains(where: { lab.contains($0) }) { continue }

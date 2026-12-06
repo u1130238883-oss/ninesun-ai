@@ -225,6 +225,7 @@ public enum WebAgent {
         if facts == nil, let url = firstURL(question), url.count >= question.count - 2 { return await readLink(url, lang: L) }
         let fortune = facts != nil
         let thinkPlan = (L == .zh && !fortune && !briefOnly) ? ThinkerNet.shared?.strategy(question) : nil
+        let stepPlan = (L == .zh && !fortune && !briefOnly) ? ThinkerNet.shared?.planSteps(question) : nil
         // 「台北101比玉山高多少」：拆成兩個小問題分別查，再換算、相減（查不到兩個數字就照一般的方法查）
         if L == .zh, !fortune, !briefOnly, let ms = MultiStep.parse(question), let r = await MultiStep.solve(ms, lang: L, progress: progress) {
             return r
@@ -256,7 +257,9 @@ public enum WebAgent {
         // ① 先想清楚要什麼樣的答案（數字、名單、原因、做法……），照這個決定怎麼查、怎麼挑
         let fr = zh && !fortune ? Understanding.withRecency(Understanding.frame(question), question: question) : nil
         // 讓使用者看到思考的步驟（不會覺得卡住）
-        let stratTag = thinkPlan.map { $0.p >= 0.60 ? "（\($0.mode.labelZh)）" : "" } ?? ""
+        let stepTag = stepPlan.flatMap { $0.active.isEmpty ? nil : $0.active.prefix(2).map(\.labelZh).joined(separator: "+") }
+        let planDesc = [thinkPlan.flatMap { $0.p >= 0.60 ? $0.mode.labelZh : nil }, stepTag].compactMap { $0 }.joined(separator: "｜")
+        let stratTag = planDesc.isEmpty ? "" : "（\(planDesc)）"
         progress?("① 先想清楚你要的是什麼\(stratTag)" + (fr.map { "：" + $0.restated } ?? "…"))
 
         // 維基百科的開頭摘要（作品再加劇情那一節）：問「X 是什麼」「X 在講什麼」、或只丟一個名字時先去拿。
@@ -274,16 +277,6 @@ public enum WebAgent {
             return nil
         }()
         var brief: (title: String, text: String, url: String)?
-        // NineSun 自己知道這部作品（works.txt）：百科拿不到、或拿錯條目（「鐵達尼號」拿到船）時就用自己知道的
-        let offlineWorkOnly = zh && !fortune ? Library.workAnswer(question) : nil
-        let offlineWork = offlineWorkOnly ?? (zh && !fortune ? Library.defineAnswer(question) : nil)
-        func offline() -> Result? {
-            guard let text = offlineWork else { return nil }
-            var r = Result(text: "📌 回答\n" + text, card: nil, found: true, engines: ["library": 1])
-            r.answered = true; r.confident = true; r.evidence = [text]
-            r.want = fr.map { SelfTuning.kind($0.want) }
-            return r
-        }
         if let t = briefTerm {
             let prefer = ["小說", "書"].contains { question.contains($0) } ? ["小說", "書"]
                 : ["電影", "這部片", "影片"].contains { question.contains($0) } ? ["電影"]
@@ -294,9 +287,6 @@ public enum WebAgent {
                 let asksWhat = Understanding.workTitle(question) != nil || EchoEngine.bareTitle(Understanding.clean(question))
                 let direct = (fr?.want == .definition || plan.kind == .person) && !asksWhat ? WikiAnswer.define(subject: t, brief: b)
                     : asksWhat ? WikiAnswer.work(title: t, brief: b) : nil
-                // 自己知道這部作品，百科卻沒給故事（拿到的是同名的船、地名）：用自己知道的
-                // （只限作品：定義題百科的說明通常比自己的一兩句完整）
-                if offlineWorkOnly != nil, direct.map({ !$0.text.contains("📖") }) ?? true, let r = offline() { return r }
                 if let direct {
                     var r = Result(text: direct.text, card: nil, found: true, engines: ["wikibrief": 1])
                     r.answered = true; r.confident = true; r.evidence = direct.evidence
@@ -304,11 +294,8 @@ public enum WebAgent {
                     return r
                 }
             }
-            if brief == nil, let r = offline() { return r }
             if briefOnly, brief == nil { return Result(text: Loc.s("webFail", L, plan.keywords), card: nil, found: false, engines: [:]) }
         }
-        // 自己知道的作品，百科又沒查到：不用再去問搜尋引擎（常被擋），直接說
-        if let r = offline() { return r }
 
         // ②③ 拆成幾組關鍵字，同時上網查（tag -1：整體；0…：各個小問題）
         var jobs: [(tag: Int, q: String, full: Bool)] = []
@@ -422,7 +409,7 @@ public enum WebAgent {
             // 救援查詢：搜尋引擎暫時沒給結果或被擋時，改用官方維基百科純文字摘要 API 補查（不會抓頁尾雜訊）
             if !fortune {
                 let wt = WebSearch.wikiTerm(question)
-                if zh, let wb = await within(5) { await WebSearch.wikiBrief(plan.core, L, work: briefWork) } ?? nil,
+                if zh, let wb = await within(5, { await WebSearch.wikiBrief(plan.core, L, work: briefWork) }) ?? nil,
                    let direct = WikiAnswer.define(subject: plan.core, brief: wb) {
                     var r = Result(text: direct.text, card: nil, found: true, engines: ["wikibrief-rescue": 1])
                     r.answered = true; r.confident = true; r.evidence = direct.evidence
@@ -766,17 +753,40 @@ public enum WebAgent {
             .filter { f in focusWords.isEmpty || focusWords.contains { f.text.contains($0) } }
         // 引用的焦點：主題詞（引文只取包含主題的那一小段）
         let qFocus = [fr?.subject ?? plan.core] + plan.core.split(separator: " ").map(String.init)
+        func safeQuote(_ text: String, host: String, focus: [String] = qFocus) -> String {
+            guard !Cite.isQuestionEcho(text) else { return "" }
+            if !zh { return WebSearch.clip(text, 240) + "（\(host)）" }
+            let q1 = Cite.quote(text, host: host, focus: focus)
+            if plan.numeric && !q1.isEmpty && !hasNumber(q1, besides: plan.core) {
+                let ns = text as NSString
+                if let re = try? NSRegularExpression(pattern: #"\d+(?:,\d{3})*(?:\.\d+)?"#),
+                   let m = re.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) {
+                    let tok = ns.substring(with: m.range)
+                    let q2 = Cite.quote(text, host: host, focus: [tok] + focus)
+                    if !q2.isEmpty { return q2 }
+                }
+            }
+            return q1
+        }
         var answer = ""
-        if let lead2 { answer = zh ? Cite.quote(lead2, host: leadSource ?? "", focus: qFocus) : lead2 }
-        else if let first = (strat.angles.isEmpty ? ranked : ranked.filter { $0.angle <= 0 }).first(where: { $0.text.count >= 30 }) ?? ranked.first {
-            answer = zh ? Cite.quote(first.text, host: first.host, focus: qFocus) : WebSearch.clip(first.text, 240) + "（\(first.host)）"
+        if let lead2 { answer = zh ? safeQuote(lead2, host: leadSource ?? "") : lead2 }
+        if answer.isEmpty {
+            let pool = (strat.angles.isEmpty ? ranked : ranked.filter { $0.angle <= 0 })
+            if plan.numeric, plan.kind != .weather,
+               let f = pool.first(where: { hasNumber($0.text, besides: plan.core) && !safeQuote($0.text, host: $0.host).isEmpty })
+                    ?? ranked.first(where: { hasNumber($0.text, besides: plan.core) && !safeQuote($0.text, host: $0.host).isEmpty }) {
+                answer = safeQuote(f.text, host: f.host)
+            } else if let first = pool.first(where: { $0.text.count >= 30 && !safeQuote($0.text, host: $0.host).isEmpty })
+                        ?? ranked.first(where: { !safeQuote($0.text, host: $0.host).isEmpty }) {
+                answer = safeQuote(first.text, host: first.host)
+            }
         }
         // 問為什麼：開頭那句要真的在講原因；問做法：要真的有步驟。找不到就老實說，不拿不相關的句子充數
         if lead2 == nil, plan.kind == .reason || plan.kind == .method {
             let markers = plan.kind == .reason ? ["因為", "由於", "原因", "所以", "導致", "造成", "散射", "是因"]
                                                : ["步驟", "先", "再", "然後", "接著", "最後", "分鐘", "加入", "放入", "倒入", "按下"]
-            if let f = ranked.first(where: { r in markers.contains { r.text.contains($0) } }) {
-                answer = zh ? Cite.quote(f.text, host: f.host, focus: qFocus) : WebSearch.clip(f.text, 240) + "（\(f.host)）"
+            if let f = ranked.first(where: { r in markers.contains { r.text.contains($0) } && !safeQuote(r.text, host: r.host).isEmpty }) {
+                answer = safeQuote(f.text, host: f.host)
             } else if zh {
                 answer = plan.kind == .reason ? "我在網路上沒找到把原因講清楚的資料，下面是找到的相關內容，僅供參考。"
                                               : "我在網路上沒找到清楚的步驟，下面是找到的相關內容，僅供參考；你也可以把問題講得更具體一點，我再查一次。"
@@ -794,16 +804,16 @@ public enum WebAgent {
         }
         // 問數量：直接答案裡沒有數字，就改用有數字、最相關的那句
         if plan.numeric, plan.kind != .weather, !hasNumber(answer, besides: plan.core),
-           let withNum = ranked.first(where: { hasNumber($0.text, besides: plan.core) }) {
-            answer = (zh ? Cite.quote(withNum.text, host: withNum.host, focus: qFocus) : WebSearch.clip(withNum.text, 240) + "（\(withNum.host)）")
+           let withNum = ranked.first(where: { hasNumber($0.text, besides: plan.core) && !safeQuote($0.text, host: $0.host).isEmpty }) {
+            answer = safeQuote(withNum.text, host: withNum.host)
         }
         // 問數量：看各來源說的數字，多數決，並說明為什麼會有不同說法
         if plan.numeric, plan.kind != .weather, lead2 == nil, let vote = numberVote(ranked, core: plan.core) {
             var head = "多數來源的說法是 \(vote.best)（\(vote.bestCount) 個來源）"
             if !vote.others.isEmpty { head += "；也有 " + vote.others.joined(separator: "、") + " 的說法，通常是計算標準不同" }
             head += "。"
-            if let s = ranked.first(where: { $0.text.contains(vote.best) }) {
-                answer = head + "\n依據：" + Cite.quote(s.text, host: s.host, focus: [vote.best])
+            if let s = ranked.first(where: { $0.text.contains(vote.best) && !safeQuote($0.text, host: $0.host, focus: [vote.best]).isEmpty }) {
+                answer = head + "\n依據：" + safeQuote(s.text, host: s.host, focus: [vote.best])
             } else {
                 answer = head + (answer.isEmpty ? "" : "\n" + answer)
             }
@@ -812,8 +822,8 @@ public enum WebAgent {
         if plan.numeric, zh, let units = [("多遠", ["公里", "km", "英里", "光年", "公尺", "天文單位"]), ("多高", ["公尺", "米"]),
                                             ("多重", ["公斤", "噸", "克", "kg"]), ("多深", ["公尺", "米"]), ("多長", ["公里", "公尺", "米"])]
             .first(where: { question.contains($0.0) })?.1, !units.contains(where: { answer.contains($0) }) {
-            if let f = ranked.first(where: { r in units.contains { r.text.contains($0) } && hasNumber(r.text, besides: plan.core) }) {
-                answer = zh ? Cite.quote(f.text, host: f.host, focus: qFocus) : WebSearch.clip(f.text, 240) + "（\(f.host)）"
+            if let f = ranked.first(where: { r in units.contains { r.text.contains($0) } && hasNumber(r.text, besides: plan.core) && !safeQuote(r.text, host: r.host).isEmpty }) {
+                answer = safeQuote(f.text, host: f.host)
             } else {
                 answer = "我在網路上沒找到確切的數字，下面是找到的相關資料，建議再確認。"
             }
@@ -823,7 +833,7 @@ public enum WebAgent {
             let key = termSet(Understanding.plain(fr.subject)).filter { $0.contains(where: isCJK) }
             let mentions = { (t: String) in key.isEmpty || score(t, key) >= max(1, key.count / 3) }
             if !mentions(answer) {
-                if let f = ranked.first(where: { mentions($0.text) && $0.text.count >= 20 }) { answer = zh ? Cite.quote(f.text, host: f.host, focus: qFocus) : WebSearch.clip(f.text, 240) + "（\(f.host)）" }
+                if let f = ranked.first(where: { mentions($0.text) && $0.text.count >= 20 && !safeQuote($0.text, host: $0.host).isEmpty }) { answer = safeQuote(f.text, host: f.host) }
                 else { answer = "我找到的資料跟你問的主題對不太上，下面是比較接近的內容，僅供參考。" }
             }
         }
@@ -837,7 +847,14 @@ public enum WebAgent {
                 case .steps: answer = "我查了兩輪，沒找到清楚的步驟，下面是找到的相關內容；你也可以講得更具體一點，我再查一次。"
                 case .open where fr.restated.contains("明確的名稱"):
                     answer = "我查了兩輪，沒找到直接回答「\(fr.subject)是哪一個」的資料，下面是找到的相關內容；你也可以換個說法再問我一次。"
-                case let .compare(a, b): answer = "我查了兩輪，沒找到把「\(a)」和「\(b)」直接放在一起比較的可靠資料。比較這類東西，可以看價格、耐用度、使用習慣、跟你已有的東西合不合；告訴我你的預算和用途，我再幫你查得更準。"
+                case let .compare(a, b):
+                    let shoppingCues = ["買", "手機", "筆電", "電腦", "車", "耳機", "相機", "平板", "家電", "iphone", "安卓", "android", "mac", "windows", "租房", "買房", "品牌", "型號", "值得買", "挑選"]
+                    let qLow = (question + a + b).lowercased()
+                    if shoppingCues.contains(where: { qLow.contains($0) }) {
+                        answer = "我查了兩輪，沒找到把「\(a)」和「\(b)」直接放在一起比較的可靠資料。比較這類東西，可以看價格、耐用度、使用習慣、跟你已有的東西合不合；告訴我你的預算和用途，我再幫你查得更準。"
+                    } else {
+                        answer = "我查了兩輪，沒找到把「\(a)」和「\(b)」直接放在一起比較的可靠資料。你可以告訴我你最在意的面向（例如效果、習慣或適合情境），我換個角度再幫你查。"
+                    }
                 default: break
                 }
             }

@@ -192,11 +192,11 @@ public enum Idioms {
                                               "驚訝": "驚訝", "擔心": "擔心", "謙虛": "謙虛", "鼓勵": "鼓勵", "安慰": "安慰"]
     static let themeMeaning: [String: String] = ["說話": "說", "團結": "一起", "很多人": "人非常多", "專心": "專"]
     public static func theme(_ t0: String) -> [Entry] {
-        // 「很開心」「非常努力」：程度副詞不影響主題
+        // 「很開心」「非常努力」：程度副詞不影響主題（「很多人」的「很」是主題詞本身，先查原詞）
         let t = t0.replacingOccurrences(of: #"^(很|非常|超|好|十分|特別|超級|有點)"#, with: "", options: .regularExpression)
-        if let tone = themeTone[t] { return all.filter { $0.tones.contains(tone) } }
-        let w = themeMeaning[t] ?? t
-        guard w.count >= 1, t.count >= 2 else { return [] }
+        if let tone = themeTone[t0] ?? themeTone[t] { return all.filter { $0.tones.contains(tone) } }
+        let w = themeMeaning[t0] ?? themeMeaning[t] ?? t
+        guard w.count >= 1, (themeMeaning[t0] != nil || t.count >= 2) else { return [] }
         return all.filter { $0.meaning.contains(w) }
     }
 

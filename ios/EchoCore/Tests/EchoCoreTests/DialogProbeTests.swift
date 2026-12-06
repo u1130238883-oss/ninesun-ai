@@ -8,7 +8,6 @@ final class DialogProbeTests: XCTestCase {
         guard let path = ProcessInfo.processInfo.environment["NINESUN_DIALOGS"] else { throw XCTSkip("") }
         let res = EchoCoreTests.resources
         Brain.shared = try? Brain(weights: Data(contentsOf: res.appendingPathComponent("reader.bin")), metaJSON: Data(contentsOf: res.appendingPathComponent("reader.json")))
-        MeaningMatch.shared = try? MeaningMatch(weights: Data(contentsOf: res.appendingPathComponent("meaning.bin")), metaJSON: Data(contentsOf: res.appendingPathComponent("meaning.json")))
         let turns = Int(ProcessInfo.processInfo.environment["NINESUN_DIALOG_TURNS"] ?? "2") ?? 2
         for line in try String(contentsOfFile: path, encoding: .utf8).split(separator: "\n") where !line.hasPrefix("#") {
             let qs = line.split(separator: "|").map(String.init).prefix(turns)

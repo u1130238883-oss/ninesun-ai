@@ -153,8 +153,6 @@ final class ChatViewModel: ObservableObject {
                 Brain.shared = try? Brain(bundle: .main)
                 // 理解問題（自己訓練的模型）：看懂這句話要的是什麼——列出有哪些、在講什麼、有幾個……
                 Intent.shared = try? Intent(bundle: .main)
-                // 意思比對：換了說法的問題、規則沒認出的想輕生的話（NineSun 自己訓練的模型，要用上面的閱讀模型）
-                MeaningMatch.shared = try? MeaningMatch(bundle: .main)
                 // 情緒與潛台詞理解：沒出現關鍵字的委屈、疲憊、焦慮、成就感等自然表達（要用上面的閱讀模型）
                 AffectNet.shared = try? AffectNet(bundle: .main)
                 // 思考與推理大腦：問題拆解策略、網頁證據品質檢驗、跨網站說法一致／矛盾比對（要用上面的閱讀模型）
@@ -187,7 +185,7 @@ final class ChatViewModel: ObservableObject {
                                 "Signal connected! Welcome back. Today's fortune, BaZi, Zi Wei, a hexagram, or just a chat?",
                                 "¡Señal conectada! Bienvenido de nuevo. ¿Suerte de hoy, BaZi, Zi Wei, un hexagrama o charlar?",
                                 "Segnale connesso! Bentornato. Fortuna di oggi, BaZi, Zi Wei, un esagramma o due chiacchiere?")
-                        self.turns.append(ChatTurn(role: .echo, text: self.rules.enforce(hello), source: .tool))
+                        self.finish(ChatTurn(role: .echo, text: self.rules.enforce(hello), source: .tool), notify: false)
                     }
                     // 大腦下載好了：先讀進記憶體，第一個問題就不用等
                     if let brain = self.brainPath { LocalBrain.shared.preload(modelPath: brain) }
@@ -454,10 +452,10 @@ final class ChatViewModel: ObservableObject {
         let past = turns.dropLast().suffix(6).filter { !$0.text.isEmpty }.map { LocalBrain.Turn(fromUser: $0.role == .user, text: $0.text) }
         let work = BackgroundWork.start()
         LocalBrain.shared.ask(modelPath: brain, system: "", history: Array(past), user: text, mode: .chat, lang: "raw",
-                              onText: { t in work.tick(t.count); DispatchQueue.main.async { if !t.isEmpty { self.streaming = t } } },
+                              onText: { t in DispatchQueue.main.async { if !t.isEmpty { self.streaming = t } } },
                               done: { result in
-            work.end()
             DispatchQueue.main.async {
+                defer { work.end() }
                 switch result {
                 case .success(let r) where !r.text.isEmpty:
                     var turn = ChatTurn(role: .echo, text: r.text, source: .neural)
@@ -538,10 +536,10 @@ final class ChatViewModel: ObservableObject {
         // 切到別的 App 也繼續寫
         let work = BackgroundWork.start()
         LocalBrain.shared.ask(modelPath: brain, system: system, history: Array(past), user: user, mode: mode, lang: L.rawValue,
-                              onText: { t in work.tick(t.count); DispatchQueue.main.async { if !t.isEmpty { self.streaming = LocalBrain.noKiss(t) } } },
+                              onText: { t in DispatchQueue.main.async { if !t.isEmpty { self.streaming = LocalBrain.noKiss(t) } } },
                               done: { result in
-            work.end()
             DispatchQueue.main.async {
+                defer { work.end() }
                 switch result {
                 case .success(let r) where !r.text.isEmpty:
                     // 一般聊天不讓大腦說髒話
@@ -573,15 +571,14 @@ final class ChatViewModel: ObservableObject {
         let work = BackgroundWork.start()
         LocalBrain.shared.ask(modelPath: brain, system: system, history: Array(past), user: user, mode: .roleplay, lang: L.rawValue,
                               onText: { t in
-            work.tick(t.count)
             // 大腦寫到未成年的內容：馬上停、不顯示
             if AdultGuard.crosses(t) { LocalBrain.shared.cancel(); return }
             let shown = LocalBrain.dropNarration(t, question: text, partial: true)
             DispatchQueue.main.async { if !t.isEmpty { self.streaming = LocalBrain.noKiss(shown) } }
         },
                               done: { result in
-            work.end()
             DispatchQueue.main.async {
+                defer { work.end() }
                 switch result {
                 case .success(let r) where AdultGuard.crosses(r.text):
                     self.finish(ChatTurn(role: .echo, text: AdultGuard.refusal(L), source: .tool))
@@ -648,6 +645,7 @@ final class ChatViewModel: ObservableObject {
                 + "\n\n用上面的結果回答對方的問題：先講結論，再用白話說為什麼（起因 → 落在哪個領域 → 呈現出來的樣子 → 心裡的感受），最後給一個具體可做的建議。"
         }
         streaming = cfg.names.count > 1 ? "🤖 同時問 " + cfg.names.joined(separator: "、") + "，再融合成我的看法…" : "🤖 思考中…"
+        let work = BackgroundWork.start()
         Task { [self] in
             let reply = await AskAIs.chat(text, history: past, evidence: [], lang: L, config: cfg, persona: persona)
             await MainActor.run {
@@ -655,10 +653,13 @@ final class ChatViewModel: ObservableObject {
                     // AI 回答不了（額度用完、忙線…）：不卡住、不報錯，NineSun 自己回答
                     self.streaming = ""
                     self.localReply(text)
+                    work.end()
                     return
                 }
                 self.streaming = ""
-                self.play(text: reply.text, final: ChatTurn(role: .echo, text: reply.text, source: .neural))
+                self.play(text: reply.text, final: ChatTurn(role: .echo, text: reply.text, source: .neural)) {
+                    work.end()
+                }
             }
         }
     }
@@ -731,13 +732,17 @@ final class ChatViewModel: ObservableObject {
         let offerAI = api && !cfg.enabled && !aiHintShown
         // 查資料時一步一步顯示在想什麼（理解問題 → 搜尋 → 閱讀 → 比對），不會像卡住
         let show: @Sendable (String) -> Void = { [weak self] step in DispatchQueue.main.async { self?.streaming = step } }
+        let work = BackgroundWork.start()
         Task { [self] in
             let r = await WebAgent.run(q, facts: nil, lang: L, avoid: avoid, reflect: reflect, asker: asker, briefOnly: briefOnly, progress: quietIfNothing ? nil : show)
             // 有大腦：網路上查到的交給大腦讀、整理成回答；沒查到（或被擋）就用它自己知道的回答，並老實說
             if let brain {
                 let got = r.found && !r.text.contains("擋住")
                 if briefOnly, !got {
-                    await MainActor.run { self.brainChat(asked ?? q, L, brain: brain) { _ in self.lookupWeb(q, L) } }
+                    await MainActor.run {
+                        self.brainChat(asked ?? q, L, brain: brain) { _ in self.lookupWeb(q, L) }
+                        work.end()
+                    }
                     return
                 }
                 // 引擎已經整理好的長名單、步驟：直接給（大腦重寫長名單會抄錯）
@@ -747,7 +752,7 @@ final class ChatViewModel: ObservableObject {
                     await MainActor.run {
                         self.saveFile(SelfTuning.shared.state, Self.tuningURL)
                         self.streaming = ""
-                        self.play(text: turn.text, final: turn)
+                        self.play(text: turn.text, final: turn) { work.end() }
                     }
                     return
                 }
@@ -772,11 +777,18 @@ final class ChatViewModel: ObservableObject {
                         turn.query = q
                         self.play(text: turn.text, final: turn)
                     }
+                    work.end()
                 }
                 return
             }
             if quietIfNothing && (!r.found || !r.answered) {
-                await MainActor.run { self.saveFile(SelfTuning.shared.state, Self.tuningURL); self.thinking = false; self.streaming = nil; self.saveHistory() }
+                await MainActor.run {
+                    self.saveFile(SelfTuning.shared.state, Self.tuningURL)
+                    self.thinking = false
+                    self.streaming = nil
+                    self.saveHistory()
+                    work.end()
+                }
                 return
             }
             var text = quietIfNothing ? "我再上網查了一下，補充幾個資料：\n\n" + r.text : r.text
@@ -803,7 +815,7 @@ final class ChatViewModel: ObservableObject {
                 self.saveFile(Notebook.shared.state, Self.notebookURL)
                 // 答案一段一段打出來，比一下子跳出一大段順
                 self.streaming = ""
-                self.play(text: turn.text, final: turn)
+                self.play(text: turn.text, final: turn) { work.end() }
             }
         }
     }
@@ -813,17 +825,21 @@ final class ChatViewModel: ObservableObject {
         let book = rules
         thinking = true
         streaming = ""
+        let work = BackgroundWork.start()
         Task { [self] in
             let r = await WebAgent.run(term, facts: facts, also: also, lang: L)
             let text = r.text.hasPrefix("🔎") ? "我再上網查了網路上對你盤上這些組合的說法，一句一句拿來對照你的盤：\n\n" + r.text : r.text
             let turn = ChatTurn(role: .echo, text: book.enforce(text), source: .knowledge, card: r.card)
-            await MainActor.run { self.finish(turn) }
+            await MainActor.run {
+                self.finish(turn)
+                work.end()
+            }
         }
     }
 
     /// 打字的泡泡換成正式的訊息：同一瞬間換掉、不做淡入動畫。
     /// （以前先拿掉打字泡泡、再用動畫淡入新訊息，中間那一下是空的，畫面會閃黑一下、捲動位置也會跳）
-    private func finish(_ turn: ChatTurn) {
+    private func finish(_ turn: ChatTurn, notify: Bool = true) {
         var turn = turn
         if turn.role == .echo { turn.text = LocalBrain.noKiss(turn.text) }
         var tx = Transaction()
@@ -834,10 +850,18 @@ final class ChatViewModel: ObservableObject {
             thinking = false
         }
         saveHistory()
+        if notify && turn.role == .echo {
+            BackgroundWork.notifyReplyReady(turn.text)
+        }
     }
 
-    /// 打字機效果（then：打完之後接著做的事）
+    /// 打字機效果（then：打完之後接著做的事；在背景時直接寫完並發通知）
     private func play(text: String, final: ChatTurn, then: (() -> Void)? = nil) {
+        if UIApplication.shared.applicationState != .active {
+            self.finish(final)
+            then?()
+            return
+        }
         let chars = LocalBrain.noKiss(text).map(String.init)
         var i = 0
         let step = max(1, chars.count / 60)

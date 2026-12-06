@@ -15,14 +15,11 @@ final class WebRoutingTests: XCTestCase {
 
         let web: [String] = [
             "廣州塔有多高？", "上網查 iPhone 17 價格", "幫我查一下今天的新聞", "明天台北天氣如何", "美元對台幣匯率多少",
-            // 量子電腦、紅燒肉 NineSun 自己知道了（2026-11-16 加進常識），換成不知道的題目
+            "量子電腦是什麼", "紅燒肉怎麼煮",
             "弦理論是什麼", "日本首相是誰", "搜尋 珍珠奶茶的由來", "佛跳牆怎麼煮", "世界上第二高的山是哪一座",
             "上網查偏財格", "who won the last world cup", "what is the capital of Peru", "search quantum physics",
             "高雄到台南要多久", "今天股市怎麼樣？", "甲減是什麼", "甲狀腺疾病有哪些", "我有甲減要注意什麼", "甲亢的症狀",
             "橋本氏甲狀腺炎怎麼治療", "糖尿病可以吃什麼", "鄰居違建怎麼檢舉", "車禍對方不賠償怎麼辦", "遺囑要怎麼寫才有效",
-            // 「宮保雞丁怎麼煮」NineSun 自己會了（2026-11-17），換成「佛跳牆怎麼煮」；「離婚要準備什麼」也知道了，換成「收養小孩要準備什麼」
-            // 「房東不還押金怎麼辦」NineSun 自己知道了（2026-11-17），換成「鄰居違建怎麼檢舉」；「老闆不給加班費違法嗎」也知道了，換成「遺囑要怎麼寫才有效」
-            // 「玉山和富士山哪個高」NineSun 自己會比了（2026-11-16），換成不認得的東西來比
             "收養小孩要準備什麼", "被詐騙了怎麼辦", "遺產怎麼分", "台北101比玉山高多少", "廣州塔和台北101哪個高",
         ]
         var fails: [String] = []
@@ -36,11 +33,6 @@ final class WebRoutingTests: XCTestCase {
         for q in local {
             let r = engine.reply(to: q, context: ctx)
             if r.webQuery != nil { fails.append("✗ 不該上網：\(q)") }
-        }
-        // 自己知道的就自己回答（不用等搜尋引擎、不怕被擋）
-        for (q, must) in [("量子電腦是什麼", "量子位元"), ("紅燒肉怎麼煮", "五花肉")] {
-            let r = engine.reply(to: q, context: ctx)
-            if r.webQuery != nil || !r.turn.text.contains(must) { fails.append("✗ 自己知道卻沒答好：\(q)") }
         }
         print("WEB-ROUTING: \(web.count + local.count - fails.count) ok, \(fails.count) failed")
         fails.forEach { print($0) }
@@ -170,10 +162,9 @@ final class WebThinkingTests: XCTestCase {
         for q in ["把冰箱放進大象裡需要多少步", "一公斤的鐵和一公斤的棉花哪個重"] {
             XCTAssertNotNil(engine.reply(to: q, context: ctx).webQuery, q)
         }
-        // 自己的常識答得出來就先答（不帶宮位標籤）；追問要補主題
+        // 不靠寫死的常識庫：知識題直接交給上網，追問也要補主題
         let a = engine.reply(to: "加拿大有多少個省？", context: ctx)
-        XCTAssertTrue(a.turn.text.contains("10 個省"), a.turn.text)
-        XCTAssertNil(a.turn.palace)
+        XCTAssertNotNil(a.webQuery, a.turn.text)
         let b = engine.reply(to: "那這些省都是哪些省", history: [ChatTurn(role: .user, text: "加拿大有多少個省？"), a.turn], context: ctx)
         XCTAssertTrue(b.webQuery?.contains("加拿大") == true, b.webQuery ?? "nil")
     }
@@ -185,7 +176,7 @@ final class WebConversationLiveTests: XCTestCase {
     /// （只有這個測試在寫，不會跟其他輸出混在一起；控制字元換成「�」，免得整行被 grep 當成二進位丟掉）
     lazy var out: FileHandle? = {
         guard let path = ProcessInfo.processInfo.environment["NINESUN_LIVE_OUT"] else { return nil }
-        FileManager.default.createFile(atPath: path, contents: nil)
+        _ = FileManager.default.createFile(atPath: path, contents: nil)
         return FileHandle(forWritingAtPath: path)
     }()
     func say(_ s: String) {

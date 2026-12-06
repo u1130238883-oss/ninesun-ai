@@ -29,19 +29,23 @@ public enum Synthesize {
     // MARK: - 不是內容的句子
 
     /// 文章簡介、導讀、行銷：講的是「這篇文章」，不是答案本身
-    static let metaWords = ["這篇文章", "本文", "文章將", "文章會", "旨在", "小編", "帶你", "帶大家", "一起來看", "一起來了解", "為你整理", "為大家整理",
+    static let metaWords = ["這篇文章", "文章將", "文章會", "旨在", "小編", "帶你", "帶大家", "一起來看", "一起來了解", "為你整理", "為大家整理",
                             "幫你整理", "整理了", "懶人包", "以下將", "以下是", "以下為", "下面將", "下面是", "本篇", "這篇", "今天要", "今天就",
                             "點擊", "點我", "延伸閱讀", "推薦閱讀", "相關文章", "看更多", "了解更多", "閱讀更多", "繼續閱讀", "立即", "免費",
                             "下載", "訂閱", "追蹤", "按讚", "分享", "留言", "版權", "廣告", "優惠", "折扣", "客服", "登入", "註冊", "目錄",
                             "常見問題", "Q&A", "FAQ", "作者", "編輯", "發布", "更新時間", "瀏覽", "人氣", "算命", "運勢#", "加入會員", "預約",
                             "諮詢", "LINE", "私訊", "報名", "課程", "限時", "活動", "抽獎", "網友", "這裡告訴你", "告訴你", "教你", "秘訣大公開",
-                            "你知道嗎", "你是否", "是不是也", "有沒有過", "相信很多人", "很多人都", "不少人"]
+                            "你知道嗎", "你是否", "是不是也", "有沒有過", "相信很多人", "很多人都", "不少人",
+                            "筆者", "娓娓道來", "真心推薦", "往下看", "看下去", "接下來就", "就讓我們", "一起來看看", "精選了", "整理出"]
 
     public static func isMeta(_ s: String) -> Bool {
         let t = s.trimmingCharacters(in: .whitespaces)
         if t.filter({ $0 == "#" || $0 == "＃" }).count >= 1 { return true }
         if metaWords.contains(where: { t.contains($0) }) { return true }
+        if t.range(of: #"(?<!基|日|課|劇|樣|原|譯|讀)本文(?![法化學字件明獻])"#, options: .regularExpression) != nil { return true }
         if t.hasSuffix("？") || t.hasSuffix("?") { return true }
+        if t.range(of: #"^(?:\d+\s*[.:：．]\s*)?[QqAa]\s*\d*\s*[.:：．、]"#, options: .regularExpression) != nil { return true }
+        if Cite.isQuestionEcho(t) { return true }
         if t.contains("｜") || t.contains(" | ") || t.contains(" - ") || t.contains("—") && t.count < 40 { return true }
         if t.contains("http") || t.contains("www.") || t.contains(".com") { return true }
         // 表情符號開頭的多半是標題、行銷文案
@@ -56,9 +60,10 @@ public enum Synthesize {
 
     public static func clean(_ raw: String) -> String {
         var s = raw.trimmingCharacters(in: .whitespaces)
-        // 去掉表情符號、[1] 這類註腳
+        // 去掉表情符號、[1] 這類註腳與 FAQ 前綴（「3. A. …」「常見問題…」）
         s = String(String.UnicodeScalarView(s.unicodeScalars.filter { !($0.properties.isEmojiPresentation || ($0.properties.isEmoji && $0.value > 0x2000 && $0.value != 0x3001)) }))
         s = s.replacingOccurrences(of: #"\[\d+\]|\[註\d*\]|\[來源請求\]"#, with: "", options: .regularExpression)
+        s = Cite.stripFAQPrefix(s)
         // 圖片與新聞導語說明（「Photo Credit: …」「圖片來源：…」「（中央社記者…）」「文／…」「記者XXX報導」「2025/04/12」）
         s = s.replacingOccurrences(of: #"^(?i)(?:photo credit|圖片來源|圖片提供|資料來源)\s*[:：]?\s*[^，。]{0,24}(?:[)）]|\s+)"#, with: "", options: .regularExpression)
         s = s.replacingOccurrences(of: #"^(?:圖／|圖/|文／|文/|責任編輯[:：]?|編輯[:：]?)\s*[^\s，。；：]{1,16}\s*"#, with: "", options: .regularExpression)
@@ -223,8 +228,11 @@ public enum Synthesize {
         // 跟問題幾乎一樣的句子是標題（「喜歡一個人該怎麼辦？」），不是答案
         if !question.isEmpty, Double(g.intersection(question).count) / Double(max(1, g.count)) > 0.7 { return -1 }
         var rel = Double(g.intersection(topic).count)
-        // 主題只有一兩個字（「愛」「五行」「時間」）：湊不出幾個雙字詞，句子裡直接有這個主題就算講到了
-        if !subject.isEmpty, subject.count <= 2, u.text.contains(subject) { rel = max(rel, 2) }
+        // 主題只有一兩個字（「愛」「五行」「時間」）：湊不出幾個雙字詞，句子裡直接有這個主題就算講到了（「日文」亦相容「日語」）
+        if !subject.isEmpty, subject.count <= 2 {
+            let alt = subject.hasSuffix("文") ? String(subject.dropLast()) + "語" : nil
+            if u.text.contains(subject) || (alt.map { u.text.contains($0) } ?? false) { rel = max(rel, 2) }
+        }
         var s = min(rel, 3) + style(u.text) + (Cite.isProfessional(u.host) && !u.host.contains("wikipedia") ? 1.5 : 0)
         let n = u.text.count
         s += n >= 14 && n <= 90 ? 1 : (n > 140 ? -1 : 0)
@@ -232,8 +240,12 @@ public enum Synthesize {
         case .advice:
             let act = actionWords.filter { u.text.contains($0) }.count
             s += Double(min(act, 2)) + (u.item ? 1.5 : 0)
+            if u.text.count < 14 { s -= 2.5 }
+            let concreteAdvice = ["護照", "簽證", "機票", "住宿", "網路", "交通", "五十音", "假名", "文法", "單字", "聽力", "口說", "教材", "練習", "規劃", "預訂", "行李"]
+            let concreteHits = concreteAdvice.filter { u.text.contains($0) }.count
+            s += Double(min(concreteHits, 2)) * 1.2
             // 沒講到主題、也不是那篇文章裡列出來的一點：大概是別的話題
-            if rel == 0 && !u.item { s -= 2 }
+            if rel == 0 && !u.item && concreteHits < 2 { s -= 2 }
             // 名詞解釋（「咽喉痛是指…」）不是做法
             if defineWords.contains(where: { u.text.contains($0) }) || u.text.contains("是指") { s -= 3 }
         case .reason:
@@ -262,6 +274,13 @@ public enum Synthesize {
             if rel == 0 { s -= 1.5 }
         }
         return s
+    }
+
+    private static func hostRank(_ host: String) -> Int {
+        let h = host.lowercased()
+        if Cite.isPrimary(h) { return 3 }
+        if h.contains("wikipedia") || Cite.isProfessional(h) { return 2 }
+        return 1
     }
 
     /// 把各網站的句子分群：講同一件事的放一起，記下有幾個網站都這樣說
@@ -345,33 +364,57 @@ public enum Synthesize {
             wording.append([text: [u.host]])
         }
         for k in pts.indices {
-            let mine = wording[k][pts[k].text]?.count ?? 1
-            if let best = wording[k].max(by: { $0.value.count < $1.value.count }), best.value.count > mine, best.key.count >= 8 { pts[k].text = best.key }
+            func authScore(_ hs: Set<String>) -> (Int, Int) {
+                (hs.reduce(0) { $0 + hostRank($1) }, hs.count)
+            }
+            let mine = wording[k][pts[k].text].map(authScore) ?? (hostRank(pts[k].hosts.first ?? ""), 1)
+            if let best = wording[k].max(by: { a, b in authScore(a.value) < authScore(b.value) }),
+               authScore(best.value) > mine, best.key.count >= 8 {
+                pts[k].text = best.key
+            }
         }
-        return pts.filter { $0.text.count >= 8 }.sorted { $0.score > $1.score }
+        var out = pts.filter { $0.text.count >= 8 }.sorted { $0.score > $1.score }
+        if shape == .definition, out.count >= 2,
+           let st = ThinkerNet.shared?.compareStance(question: question, a: out[0].text, b: out[1].text),
+           st.label == "conflict", st.conflict >= 0.55 {
+            let r0 = out[0].hosts.map(hostRank).max() ?? 1
+            let r1 = out[1].hosts.map(hostRank).max() ?? 1
+            if r1 > r0 {
+                out.swapAt(0, 1)
+            }
+        }
+        return out
     }
 
     /// 「奧運的五環代表什麼」：直接找「五環象徵五大洲的團結」這種句子——主題後面緊接著「代表、象徵」的那句。
     /// 好幾個網站說的意思一樣的排前面；「並非由…所代表」這種否定句不算
     static func meaning(question: String, subject: String, pages: [(host: String, text: String)]) -> (text: String, hosts: [String])? {
         guard question.range(of: #"(代表|象徵|寓意)(什麼|甚麼|著什麼|了什麼|的是什麼|哪)"#, options: .regularExpression) != nil else { return nil }
-        // 主題最後那個詞（「奧運的五環」→「五環」）
+        // 主題最後那個詞（「奧運的五環」→「五環」；若寫成「奧運五環」也同時認「五環」）
         let tail = (subject.components(separatedBy: "的").last ?? subject).trimmingCharacters(in: .whitespaces)
         guard tail.count >= 2 else { return nil }
-        let pat = NSRegularExpression.escapedPattern(for: tail) + #"[^，。；！？\n]{0,10}?，?(?:分別)?(?:代表著?|象徵著?|寓意著?|意味著)\s*(?:的是|了)?([^，。；！？\n]{2,40})"#
+        var tails = [tail]
+        if tail.count >= 4 {
+            let shortTail = String(tail.suffix(2))
+            if !tails.contains(shortTail) { tails.append(shortTail) }
+        }
+        let tailAlt = tails.map { NSRegularExpression.escapedPattern(for: $0) }.joined(separator: "|")
+        let pat = "(?:" + tailAlt + #")[^，。；！？\n]{0,10}?，?(?:分別)?(?:代表著?|象徵著?|寓意著?|意味著)\s*(?:的是|了)?([^，。；！？\n]{2,40})"#
         if ProcessInfo.processInfo.environment["NINESUN_LIST_TRACE"] != nil {
-            FileHandle.standardError.write(Data("TRACE meaning tail=\(tail) pages=\(pages.count) with=\(pages.filter { $0.text.contains(tail) && ($0.text.contains("象徵") || $0.text.contains("代表")) }.count)\n".utf8))
+            FileHandle.standardError.write(Data("TRACE meaning tails=\(tails) pages=\(pages.count)\n".utf8))
         }
         guard let re = try? NSRegularExpression(pattern: pat) else { return nil }
+        let asksVisualSymbol = ["五環", "標誌", "顏色", "徽", "旗"].contains { question.contains($0) }
+        let headPrefix = tail.count >= 4 ? String(tail.prefix(2)) : ""
         var cands: [(text: String, host: String, obj: Set<String>)] = []
         for p in pages {
-            for raw in p.text.components(separatedBy: sentenceEnd) where raw.count <= 160 && raw.contains(tail) {
+            let pageHasCtx = headPrefix.isEmpty || p.text.contains(headPrefix) || p.text.contains("奧運") || p.text.contains("奧林匹克")
+            for raw in p.text.components(separatedBy: sentenceEnd) where raw.count <= 160 && (raw.contains(tail) || (pageHasCtx && tails.contains { raw.contains($0) })) {
                 let ns = raw as NSString
                 guard let m = re.firstMatch(in: raw, range: NSRange(location: 0, length: ns.length)) else { continue }
                 let whole = ns.substring(with: m.range), obj = ns.substring(with: m.range(at: 1))
                 if ["並非", "不是", "並不", "沒有", "什麼", "甚麼", "？", "?"].contains(where: { whole.contains($0) }) { continue }
-                // 句子很長時（「…於 1913 年由…設計，有著將近 110 年的歷史，由五種顏色組成之五環白底標誌，象徵著全世界的五大洲，…」）
-                // 只取講「代表什麼」的那一段：往前到上一個逗號、往後多帶一個子句
+                if asksVisualSymbol, ["格言", "口號", "精神標語"].contains(where: { raw.contains($0) }) { continue }
                 var piece = raw
                 if raw.count > 60, let r = Range(m.range, in: raw) {
                     var lo = r.lowerBound, hi = r.upperBound
@@ -396,30 +439,35 @@ public enum Synthesize {
             return hs
         }
         let best = cands.max { a, b in
-            let sa = support(a).count, sb = support(b).count
-            return sa != sb ? sa < sb : a.text.count > b.text.count
+            let ha = support(a), hb = support(b)
+            let wa = ha.reduce(0) { $0 + hostRank($1) }
+            let wb = hb.reduce(0) { $0 + hostRank($1) }
+            if wa != wb { return wa < wb }
+            return ha.count != hb.count ? ha.count < hb.count : a.text.count > b.text.count
         }!
         return (best.text, support(best))
     }
 
     /// 英文縮寫（GDP、ESG）的中文名稱：看各網站緊接著縮寫寫的名字（「國內生產毛額（GDP）」「國內生產毛額（Gross Domestic Product），簡稱GDP」
-    /// 「GDP（Gross Domestic Product，國內生產毛額）」），最多地方寫、而且比第二名多一倍以上的才算數
+    /// 「GDP（Gross Domestic Product，國內生產毛額）」），加權權威來源投票
     static func acronymName(_ subject: String, pages: [(host: String, text: String)]) -> String? {
         guard (2...6).contains(subject.count), subject.allSatisfy({ $0.isASCII && ($0.isUppercase || $0.isNumber) }) else { return nil }
         let sj = NSRegularExpression.escapedPattern(for: subject)
         let pats = [#"([\p{Han}]{3,10})\s*[（(]\s*"# + sj + #"\s*[）)]"#,
                     #"([\p{Han}]{3,10})\s*[（(][A-Za-z ,.\-]{5,60}[）)][，,]?\s*(?:簡稱|縮寫為?|縮寫是)\s*"# + sj,
-                    sj + #"\s*[（(][A-Za-z ,.\-]{5,60}[，,；]\s*([\p{Han}]{3,10})[）)]"#]
+                    sj + #"\s*[（(][A-Za-z ,.\-]{5,60}[，,；]\s*([\p{Han}]{3,10})[）)]"#,
+                    sj + #"\s*(?:是指|指的是|又稱|全稱|全名為|即為|[（(])\s*([\p{Han}]{3,10})"#]
         var votes: [String: Int] = [:]
         for p in pages {
             let ns = p.text as NSString
+            let w = hostRank(p.host)
             for pat in pats {
                 guard let re = try? NSRegularExpression(pattern: pat) else { continue }
                 for m in re.matches(in: p.text, range: NSRange(location: 0, length: ns.length)) {
                     var n = ns.substring(with: m.range(at: 1))
                     // 「什麼是國內生產毛額」「實質國內生產毛額」前面多出來的字：別的地方有比較短的同一個名字就用短的
                     for w in ["什麼是", "所謂的", "所謂", "又稱", "也就是", "即", "是", "的"] { if let r = n.range(of: w, options: .backwards), n.distance(from: r.upperBound, to: n.endIndex) >= 3 { n = String(n[r.upperBound...]) } }
-                    votes[n, default: 0] += 1
+                    votes[n, default: 0] += w
                 }
             }
         }

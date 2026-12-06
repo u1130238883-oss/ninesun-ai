@@ -35,7 +35,7 @@ public enum ThinkingEngine {
     ]
 
     private static let relationWords = [
-        "共同創辦人", "創辦人", "創始人", "執行長", "董事長", "總裁", "老闆",
+        "共同創辦人", "創辦人", "創始人", "執行長", "董事長", "總裁", "老闆", "首任", "第一任", "領導人",
         "原作者", "作者", "作家", "編劇", "導演", "畫家", "作曲家", "發明人", "發明家", "提出者", "發現者",
         "最高峰", "第一高峰", "最長河流", "最大城市", "首都", "首府", "母公司", "開發商", "製作公司"
     ]
@@ -47,15 +47,17 @@ public enum ThinkingEngine {
             .trimmingCharacters(in: CharacterSet(charactersIn: "？?。！!"))
         guard q.count >= 6, q.count <= 48 else { return nil }
         let relAlt = relationWords.joined(separator: "|")
-        let pattern = #"^(?:請問|幫我查|想知道|查一下)?(.{2,16}?)(?:的|那位|那個)?("# + relAlt + #")(.{3,24})$"#
+        let pattern = #"^(?:請問一下|請問|幫我查|想知道|查一下)?(.{2,16}?)(?:的|那位|那個)?("# + relAlt + #")(?:\s*的)?(.{3,24})$"#
         guard let m = Understanding.match(q, pattern) else { return nil }
         let root = m[1].trimmingCharacters(in: .whitespaces)
         let rel = m[2]
         let tail = m[3].trimmingCharacters(in: .whitespaces)
         guard !root.isEmpty, !tail.isEmpty else { return nil }
-        // 如果只是單跳問「X的創辦人是誰」，直接走一般查詢就好，不需要兩跳
-        let singleHopOnly = ["是誰", "叫什麼", "叫什麼名字", "是什麼", "是哪個", "是哪一位"]
+        // 如果只是單跳問「X的創辦人是誰」「X的首都是哪裡」，直接走一般查詢就好，不需要兩跳
+        let singleHopOnly = ["是誰", "叫什麼", "叫什麼名字", "是什麼", "是哪個", "是哪一個", "是哪一位", "是哪位",
+                             "是哪裡", "是哪裏", "是哪座", "是哪條", "是哪家", "是哪間", "是哪座城市", "是哪個城市"]
         if singleHopOnly.contains(tail) { return nil }
+        if ["首都", "首府", "最大城市"].contains(rel), ["在哪裡", "在哪裏", "在哪"].contains(tail) { return nil }
         let isPersonRel = !["最高峰", "第一高峰", "最長河流", "最大城市", "首都", "首府", "母公司", "開發商", "製作公司"].contains(rel)
         let hop1 = isPersonRel ? "\(root)\(rel)是誰" : "\(root)的\(rel)是什麼"
         return MultiHopPlan(root: root, relation: rel, hop1Query: hop1, hop2Tail: tail)
@@ -70,17 +72,18 @@ public enum ThinkingEngine {
             .trimmingCharacters(in: CharacterSet(charactersIn: "？?。！!"))
         guard q.count >= 5, q.count <= 48 else { return nil }
         let patterns: [(String, Int, Int, Int)] = [
-            (#"^(?:請問|幫我比較|比較一下|想問|考慮)?(.{2,18}?)(?:和|跟|與|還是|vs\.?|VS\.?)(.{2,18}?)(?:哪個|哪一個|哪台|哪支|哪款|哪邊|哪種|誰)(?:比較|更)?(.{1,16})$"#, 1, 2, 3),
-            (#"^(?:請問|幫我比較|比較一下|想問)?(.{2,18}?)(?:和|跟|與|vs\.?|VS\.?)(.{2,18}?)(?:比起來|相比)?(?:有什麼差別|差別在哪裡|差在哪裡|差在哪|優缺點比較|優缺點差在哪|各有什麼特色|怎麼選|怎麼挑|該選哪個)$"#, 1, 2, 0),
+            (#"^(?:請問|幫我比較|比較一下|想問|考慮)?(.{1,18}?)(?:和|跟|與|還是|vs\.?|VS\.?)(.{1,18}?)(?:哪個|哪一個|哪台|哪支|哪款|哪邊|哪種|誰)(?:比較|更)?(.{1,16})$"#, 1, 2, 3),
+            (#"^(?:請問|幫我比較|比較一下|想問)?(.{1,18}?)(?:和|跟|與|vs\.?|VS\.?)(.{1,18}?)(?:比起來|相比)?(?:有什麼差別|差別在哪裡|差在哪裡|差在哪|優缺點比較|優缺點差在哪|各有什麼特色|怎麼選|怎麼挑|該選哪個)$"#, 1, 2, 0),
         ]
         for (pat, ia, ib, iasp) in patterns {
             if let m = Understanding.match(q, pat) {
                 let a = cleanEntity(m[ia])
                 let b = cleanEntity(m[ib])
                 let asp = iasp > 0 && iasp < m.count ? m[iasp].trimmingCharacters(in: .whitespaces) : "優缺點與差異"
-                guard a.count >= 2, b.count >= 2, a != b else { continue }
-                let skip = ["我", "你", "他", "她", "這", "那", "什麼", "大家"]
-                if skip.contains(where: { a.hasPrefix($0) || b.hasPrefix($0) }) { continue }
+                guard a.count >= 1, b.count >= 1, a.count + b.count >= 2, a != b else { continue }
+                let skipPrefix = ["我", "你", "他", "她", "這", "那", "什麼", "大家"]
+                let skipExact: Set<String> = ["它", "誰", "啥", "人", "事", "物"]
+                if skipPrefix.contains(where: { a.hasPrefix($0) || b.hasPrefix($0) }) || skipExact.contains(a) || skipExact.contains(b) { continue }
                 return ComparePlan(a: a, b: b, aspect: asp)
             }
         }
@@ -221,6 +224,11 @@ public enum ThinkingEngine {
         return (rawSentences, hosts, urls, engines, pages.count)
     }
 
+    private static func stepHint(_ question: String, precomputed: ThinkerNet.StepPlan? = nil) -> String {
+        guard let plan = precomputed ?? ThinkerNet.shared?.planSteps(question), !plan.active.isEmpty else { return "" }
+        return "（步驟：" + plan.active.prefix(3).map(\.labelZh).joined(separator: " → ") + "）"
+    }
+
     // MARK: - Workflow 1: Multi-Hop Bridge Reasoning
 
     static func solveMultiHop(_ plan: MultiHopPlan, original question: String, lang L: Lang, progress: (@Sendable (String) -> Void)?) async -> WebAgent.Result? {
@@ -241,7 +249,7 @@ public enum ThinkingEngine {
         let allHosts = WebAgent.orderedUnique(hosts1 + hosts2)
 
         var t = "📌 回答\n" + ansBody
-        t += "\n\n🧠 思考推演：\n"
+        t += "\n\n🧠 思考過程\(stepHint(question))：\n"
         t += "① 先查出「\(plan.root)的\(plan.relation)」是 **\(bridge)**" + (hosts1.first.map { "（\($0)）" } ?? "") + "\n"
         t += "② 再以「\(bridge)」追查「\(plan.hop2Tail)」，跨站比對得出結論。"
         if !allHosts.isEmpty { t += "\n來源：" + allHosts.prefix(4).joined(separator: "、") }
@@ -272,9 +280,13 @@ public enum ThinkingEngine {
             }
             // 從句子裡抽「X的創辦人是Y」「首都為Y」
             let pat = #"(?:是|為|即|乃|叫做|名為)[「『]?([\p{Han}A-Za-z0-9·・\.]{2,14})[」』]?"#
+            let genericBridge = ["一個", "一種", "某個", "哪裡", "什麼"]
             if let m = Understanding.match(raw, pat) {
                 let cand = m[1].trimmingCharacters(in: .whitespaces)
-                if cand.count >= 2, cand != root, !cand.contains(relation) { return cand }
+                if cand.count >= 2, cand != root, !cand.contains(relation),
+                   !genericBridge.contains(where: { cand.hasPrefix($0) }) {
+                    return cand
+                }
             }
         }
         return nil
@@ -333,7 +345,7 @@ public enum ThinkingEngine {
         if let cp = stance.conflictPair {
             t += "\n\n⚠️ 不同來源觀點有分歧：\n• \(cp.a)（\(cp.hostA)）\n• \(cp.b)（\(cp.hostB)）"
         }
-        t += "\n\n🧠 思考過程：拆解成雙向比較 → 查訪 \(fetched.hosts.count) 個網站（詳讀 \(fetched.pagesRead) 頁）→ 過濾雜訊保留 \(allEv.count) 條有效證據"
+        t += "\n\n🧠 思考過程\(stepHint(question))：拆解成雙向比較 → 查訪 \(fetched.hosts.count) 個網站（詳讀 \(fetched.pagesRead) 頁）→ 過濾雜訊保留 \(allEv.count) 條有效證據"
         if stance.agreeCount > 0 { t += "，有 \(stance.agreeCount) 組跨站說法互相印證" }
         else if stance.complementCount > 0 { t += "，雙方重點互補" }
         t += "。"
@@ -403,7 +415,7 @@ public enum ThinkingEngine {
         if let cp = stance.conflictPair {
             t += "\n\n⚠️ 不同來源說法不一：\n• \(cp.a)（\(cp.hostA)）\n• \(cp.b)（\(cp.hostB)）"
         }
-        t += "\n\n🧠 思考與查證：判定為事實查證題 → 查訪 \(fetched.hosts.count) 個網站（詳讀 \(fetched.pagesRead) 頁）→ 篩出 \(ranked.count) 條高關聯證據"
+        t += "\n\n🧠 思考過程\(stepHint(question))：判定為事實查證題 → 查訪 \(fetched.hosts.count) 個網站（詳讀 \(fetched.pagesRead) 頁）→ 篩出 \(ranked.count) 條高關聯證據"
         if stance.agreeCount > 0 { t += "，\(stance.agreeCount) 組跨站來源互相印證" }
         if stance.conflictCount > 0 { t += "，偵測到 \(stance.conflictCount) 組觀點分歧並已並列呈現" }
         t += "。"
@@ -415,6 +427,51 @@ public enum ThinkingEngine {
         res.answered = true
         res.confident = citedHosts.count >= 2 && stance.conflictCount == 0
         res.evidence = ranked.map { "\($0.text)（\($0.host)）" }
+        return res
+    }
+
+    // MARK: - Workflow 4: Structured How-To / Step Distillation
+
+    public static func solveHowTo(_ question: String, stepPlan: ThinkerNet.StepPlan?, lang L: Lang, progress: (@Sendable (String) -> Void)?) async -> WebAgent.Result? {
+        guard L == .zh else { return nil }
+        let core = Understanding.clean(question)
+            .replacingOccurrences(of: #"(?:請問一下|請問|推薦什麼方法|怎麼|如何|要準備什麼|嗎|？|\?)$"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard core.count >= 2 else { return nil }
+
+        progress?("① 思考拆解（步驟彙整）：搜尋具體流程與實作指南，過濾 FAQ 與廣告…")
+        let queries = [
+            core + " 步驟 方法 攻略",
+            core + " 準備 注意事項 推薦"
+        ]
+        let fetched = await fetchSentences(queries: queries, lang: L, maxPages: 4)
+        guard !fetched.sentences.isEmpty else { return nil }
+
+        let ranked = rankEvidence(question: question, raw: fetched.sentences, maxKeep: 8)
+        let steps = ranked.compactMap { item -> (text: String, host: String)? in
+            let cleaned = Cite.stripFAQPrefix(item.text).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard cleaned.count >= 12, !Cite.isQuestionEcho(cleaned),
+                  Synthesize.actionable(cleaned) || !Synthesize.isMeta(cleaned) else { return nil }
+            let clipped = Cite.step(cleaned, limit: 64)
+            guard clipped.count >= 10 else { return nil }
+            return (clipped, item.host)
+        }
+        guard steps.count >= 3 else { return nil }
+
+        let chosen = Array(steps.prefix(5))
+        let marks = ["①", "②", "③", "④", "⑤"]
+        let citedHosts = WebAgent.orderedUnique(chosen.map(\.host))
+        var t = "綜合 \(citedHosts.count) 個網站的建議，重點步驟如下：\n"
+        t += chosen.enumerated().map { "\(marks[$0.offset]) \($0.element.text)（\($0.element.host)）" }.joined(separator: "\n")
+        t += "\n\n🧠 思考過程\(stepHint(question, precomputed: stepPlan))：查訪 \(fetched.hosts.count) 個網站（詳讀 \(fetched.pagesRead) 頁），篩出 \(chosen.count) 個具體步驟。"
+        t += "\n來源：" + citedHosts.prefix(4).joined(separator: "、")
+
+        let card = FortuneCard(title: "步驟重點整理", headline: core,
+                               details: Array(fetched.urls.prefix(4)).map { WebSearch.host($0) }, link: fetched.urls.first)
+        var res = WebAgent.Result(text: t, card: card, found: true, engines: fetched.engines)
+        res.answered = true
+        res.confident = citedHosts.count >= 2
+        res.evidence = chosen.map { "\($0.text)（\($0.host)）" }
         return res
     }
 }

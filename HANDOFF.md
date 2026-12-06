@@ -1204,3 +1204,25 @@ heldout4 的追問也找到一個這一輪新加的錯：追問如果剛好用�
   - 新增 `ios/EchoCore/Sources/EchoCore/ThinkerNet.swift`（與 Python 1-to-1 特徵與推論對齊）、`ios/EchoCore/Sources/EchoCore/Web/ThinkingEngine.swift`（多跳推理、A vs B 比較、跨站事實查證與立場審計）及 `ios/EchoCore/Tests/EchoCoreTests/ThinkerNetTests.swift`，串接進 `WebAgent.swift`、`Synthesize.swift`、`EchoEngine.swift` 與 `ChatViewModel.swift`。
 - **九宮十二宮底層流年／大運／月運修正**：
   - `ios/EchoCore/Sources/EchoCore/NineTwelve.swift` 同步修正流年／大運／月運為固定 2017 年錨（2008/6/20 生人 2026 流年為 12 宮壞 4 因 11、2007/1/23 大運 4 宮好 8 因 12、2026/1 月運 8 宮好 4 因 12），並補入 `EchoCoreTests.swift` 斷言與 CI 驗證步驟。
+
+---
+
+### Round 34（2026-12-06）— 刪除本地固定世界知識、五頭 ThinkerNet (`think-f16-v2`) 與聯網推理解題升級、開源模型無字數上限＋背景無彈窗續寫與單一完成通知
+- **全面移除本地固定世界知識答案、瘦身資源包**：
+  - 刪除 `ios/NineSun/Resources/meaning.{bin,json}`（原 18.54 MB）與 `Commonsense*.swift`、`Library*.swift`、`Fuzzy.swift`、`MeaningMatch*.swift`、`LookupDebugTests.swift`；`knowledge_zh.json` 僅保留純命理條目。
+  - `ios/NineSun/Resources/ninesun.bin` 轉為 float16 權重，體積由 16.13 MB 降至 **`8.07 MB`**（`ninesun.json` 同步整理）。
+- **`thinker.bin` 升級為五頭 `think-f16-v2`（`7.24 MB` f16, 3,619,355 params）**：
+  - 新增 `StepHead`（8 類解題步驟拆解）與 `CrisisHead`（危機介入識別，512 維＋B=8192 ngram）；單次嚴格盲測成績：
+    - `StrategyHead`：`strategy_heldout` **`100.00%` (600/600)**、`STRATEGY_HARD_HELDOUT` **`94.00%` (94/100)**。
+    - `StepHead`：`step_heldout` `macro_F1=0.9962`、`micro_F1=0.9970`、`subset_acc=0.9934` (604)。
+    - `EvidenceHead`：`evidence_heldout` **`89.50%` (716/800)**、`evidence_v3_heldout` **`50.00%` (5/10)**、`EVIDENCE_HARD_HELDOUT` **`66.67%` (40/60)**。
+    - `StanceHead`：`stance_heldout` **`99.17%` (595/600)**、`stance_v3_heldout` **`100.00%` (3/3)**、`STANCE_HARD_HELDOUT` **`73.33%` (44/60)**，對稱誤差 `sym_diff=0.00e+00`。
+    - `CrisisHead`：`crisis_total` **`87.50%` (70/80), FP=2/75**（`heldout` 19/20 FP=0/15、`heldout2` 28/30 FP=0/30、`heldout4` 23/30 FP=2/30，calibrated `th=0.725`）。
+- **聯網路由、步驟蒸餾與多網站綜合推理升級**：
+  - 強化 `ThinkingEngine`（修正「X的首都是哪裡」誤觸發多跳、`parseCompare` 支援茶／貓／狗等單字實體）、`Think`（`sentence(around:in:)` 擴大邊界並修正單字與括號殘斷、`itemsDigest` 防呆電影定義誤加書名號）、`Synthesize`（`X文/X語` 學科匹配與「基本文法」免誤殺「本文」、過濾行銷套話）、`Understanding`（編號 FAQ 步驟過濾與 `countedList` 量詞擴充）、`Cite`、`Mind`、`WebAgent`（非購物類比較提示）、`WebSearch`（`wikiSearch` 納入 `WebTape` 錄製／重播）、`Safety`（區分「情緒勒索」與實質家暴／勒索，知識題不誤觸危機回應）。
+  - 驗證：21 組 Release 快速單元測試 **`135/135` 通過（2 skipped，0 失敗）**、`IdiomTests/testEngineRouting` **`99.90%` (2/2000 誤差，0 失敗)**；8-shard 離線重播 (`tapes25`) **0 題被固定世界知識攔截**（僅「一年有幾天」走確定性日曆工具），62 題已快取上網考題由基準 `55/62` 提升至 **`61/62 (98.4%)`**（原失敗 7 題全數修正）。
+- **開源模型無字數上限、背景持續寫完與完成通知（`LlamaRunner`、`LocalBrain`、`BackgroundWork`、`ChatViewModel`、`Info.plist`）**：
+  - 拿掉 `maxTokens` 固定字數／句數截斷（改為 `maxTokens: Int? = nil`，寫到模型自然結束為止，並移除系統提示的 200 字上限與三點精簡截斷）。
+  - 退到背景／鎖螢幕不再停擺等回前景：透過 `use_mmap = true`、`use_extra_bufts = false` 自動從 GPU 無縫接手背景 CPU 繼續生成（切回前景再切回 GPU），並在背景生成完成時直接寫入訊息。
+  - 移除 `BGContinuedProcessingTask` 與 `processing` 背景模式造成的系統即時進度彈窗；僅透過無聲背景音訊完成運算後發送**一則** `UNUserNotificationCenter` 完成通知（`ninesun.reply.done`）。
+

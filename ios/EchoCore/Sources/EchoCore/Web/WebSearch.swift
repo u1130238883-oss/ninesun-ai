@@ -326,6 +326,8 @@ public enum WebSearch {
 
     private static let warmLock = NSLock()
     nonisolated(unsafe) private static var warmed = false
+    private static func isWarmed() -> Bool { warmLock.lock(); defer { warmLock.unlock() }; return warmed }
+    private static func setWarmed(_ v: Bool) { warmLock.lock(); warmed = v; warmLock.unlock() }
 
     /// DuckDuckGo：先開首頁拿 cookie，再用一般的網址查。
     /// 在 GitHub 的機器上試過：這樣 80 筆裡有 67 筆跟問題有關（以前沒有 cookie、用 POST 查，一筆都拿不到；Bing 給的是別人查的東西）
@@ -343,13 +345,13 @@ public enum WebSearch {
             if code == 429 || code == 403 || (code == 202 && !html.contains("result__")) || isBlockPage(html) { ddgPace.blocked(); return nil }
             return code < 400 ? html : nil
         }
-        let needWarm: Bool = { warmLock.lock(); defer { warmLock.unlock() }; return !warmed }()
+        let needWarm = !isWarmed()
         if needWarm {
             _ = await get("https://duckduckgo.com/")
-            warmLock.lock(); warmed = true; warmLock.unlock()
+            setWarmed(true)
         }
         guard let html = await get("https://html.duckduckgo.com/html/?q=\(enc(q))&kl=\(region)") else {
-            warmLock.lock(); warmed = false; warmLock.unlock()
+            setWarmed(false)
             return []
         }
         var out: [Hit] = []
@@ -372,7 +374,7 @@ public enum WebSearch {
             }
         }
         // 沒有結果：下次重新拿 cookie
-        if out.isEmpty { warmLock.lock(); warmed = false; warmLock.unlock() }
+        if out.isEmpty { setWarmed(false) }
         return out
     }
 
@@ -491,13 +493,17 @@ public enum WebSearch {
     static func wikiHost(_ L: Lang) -> String { "\(L.rawValue).wikipedia.org" }
 
     public static func wikiSearch(_ q: String, _ L: Lang) async -> [Hit] {
+        let tapeKey = "__wikisearch__|" + q
+        if let tape = WebTape.shared, tape.replaying {
+            return tape.search(tapeKey, L, news: false, light: true)?.hits ?? []
+        }
         let host = wikiHost(L)
         let variant = L == .zh ? "&variant=zh-tw&uselang=zh-tw" : ""
         guard let url = URL(string: "https://\(host)/w/api.php?action=query&generator=search&gsrlimit=4&gsrsearch=\(enc(q))&prop=extracts&exintro=1&explaintext=1&exsentences=3&exlimit=4&format=json&utf8=1\(variant)"),
               let d = await data(request(url, L, ua: desktopUA)),
               let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
               let pages = (obj["query"] as? [String: Any])?["pages"] as? [String: [String: Any]] else { return [] }
-        return pages.values
+        let hits: [Hit] = pages.values
             .sorted { ($0["index"] as? Int ?? 99) < ($1["index"] as? Int ?? 99) }
             .compactMap { p in
                 guard let t = p["title"] as? String else { return nil }
@@ -506,6 +512,10 @@ public enum WebSearch {
                 let zh = L == .zh ? "zh-tw/" : "wiki/"
                 return Hit(title: t, snippet: clip(ex, 300), url: "https://\(host)/\(zh)\(path)", engine: "Wikipedia")
             }
+        if let tape = WebTape.shared, !tape.replaying {
+            tape.record(tapeKey, L, news: false, light: true, Answer(lead: nil, leadSource: nil, hits: hits, engines: ["Wikipedia": hits.count]))
+        }
+        return hits
     }
 
     static func wikiSummary(_ q: String, _ L: Lang) async -> (title: String, extract: String, url: String)? {

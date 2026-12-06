@@ -27,45 +27,23 @@ final class Round27Tests: XCTestCase {
         }
     }
 
-    /// 規則的換句話說對錯條目、模型非常有把握是另一個條目：用模型的；問好不好看、會不會跌，不用模型硬配
-    func testModelOverridesAndGuards() throws {
-        let res = EchoCoreTests.resources
-        guard FileManager.default.fileExists(atPath: res.appendingPathComponent("meaning.bin").path) else { throw XCTSkip("沒有 meaning.bin") }
-        let (oldBrain, oldMM) = (Brain.shared, MeaningMatch.shared)
-        defer { Brain.shared = oldBrain; MeaningMatch.shared = oldMM }
-        Brain.shared = try Brain(weights: Data(contentsOf: res.appendingPathComponent("reader.bin")),
-                                 metaJSON: Data(contentsOf: res.appendingPathComponent("reader.json")))
-        MeaningMatch.shared = try MeaningMatch(weights: Data(contentsOf: res.appendingPathComponent("meaning.bin")),
-                                               metaJSON: Data(contentsOf: res.appendingPathComponent("meaning.json")))
-        let engine = try SimpleQuestionsProbeTests.engine()
-        func ask(_ q: String) -> EchoEngine.Reply { engine.reply(to: q, history: [], context: EchoEngine.Context()) }
-        let a = ask("下雨天衣服都乾不了")
-        XCTAssertTrue(a.turn.text.contains("衣服快點乾"), a.turn.text)
-        XCTAssertFalse(ask("我想知道出國需要注意哪些？").turn.text.contains("韓國"))
-        XCTAssertFalse(ask("東京奧運是哪一年呢").turn.text.contains("古希臘"))
-        for q in ["哭泣的駱駝好看嗎", "房價會跌嗎"] {
-            let r = ask(q)
-            XCTAssertFalse(r.turn.text.contains("駝峰") || r.turn.text.contains("房貸是"), q + " → " + r.turn.text)
-        }
-    }
-
-    /// 探測找到的：吃藥不是推薦美食；「吃完飯就想睡」不是在說吃了什麼；擔心的好消息不先恭喜；新加的生活知識
+    /// 日常百科、生活疑難、醫藥問題都應直接上網查證，不再由離線規則或硬寫答案攔截
     func testProbeFixes() throws {
-        // 每一題用新的引擎（字典的順序每次不同，同一個引擎會帶著上一題的狀態）
-        func ask(_ q: String) -> String { (try? SimpleQuestionsProbeTests.engine())?.reply(to: q, history: [], context: EchoEngine.Context()).turn.text ?? "" }
-        XCTAssertFalse(ask("頭痛要吃什麼藥").contains("我推薦這幾個"))
-        XCTAssertFalse(ask("吃完飯就想睡").contains("好吃嗎"))
+        func reply(_ q: String) -> EchoEngine.Reply { (try? SimpleQuestionsProbeTests.engine())!.reply(to: q, history: [], context: EchoEngine.Context()) }
+        XCTAssertFalse(reply("頭痛要吃什麼藥").turn.text.contains("我推薦這幾個"))
+        XCTAssertNotNil(reply("頭痛要吃什麼藥").webQuery)
+        XCTAssertFalse(reply("吃完飯就想睡").turn.text.contains("好吃嗎"))
         XCTAssertEqual(Talk.chat("我吃完拉麵了")?.hasPrefix("拉麵好吃嗎"), true)
-        XCTAssertFalse(ask("畢業了不知道要做什麼").contains("恭喜"))
-        let expect = ["衣服沾到原子筆": "原子筆", "被狗咬到要打針嗎": "肥皂", "網路一直斷線": "路由器", "耳機一邊沒聲音": "平衡",
-                      "信用卡忘記繳會怎樣": "最低應繳", "手機掉到馬桶": "關機", "起床脖子好痛": "落枕", "兔子不吃東西": "12 小時",
-                      "汽車電瓶沒電怎麼辦": "道路救援", "照片不小心刪掉了": "最近刪除", "菜太鹹了怎麼救": "稀釋",
-                      "那個我家冰箱好像不冷了耶": "膠條", "欸我那個機車發不動了": "側柱", "我想要存錢但是每個月都花光光": "記帳",
-                      "就是我想減肥但是晚上都會很餓": "減肥", "那個我朋友生日要送什麼比較好": "送禮", "早上都爬不起來": "早起",
-                      "手機一直自己重開機": "更新", "健保卡怎麼註冊": "快易通", "瓦斯桶沒瓦斯了": "瓦斯行", "水龍頭一直滴水": "墊片",
-                      "前天我錄取醫學系了，真的，怎麼辦！": "恭喜", "喜歡的人不喜歡我": "難受", "長輩一直轉傳假消息": "查證",
-                      "麵包發霉了切掉還能吃嗎": "丟掉", "想跟女朋友求婚": "求婚"]
-        for (q, w) in expect { XCTAssertTrue(ask(q).contains(w), q + " → " + ask(q)) }
+        XCTAssertFalse(reply("畢業了不知道要做什麼").turn.text.contains("恭喜"))
+        for q in ["下雨天衣服都乾不了", "哭泣的駱駝好看嗎", "房價會跌嗎", "衣服沾到原子筆", "被狗咬到要打針嗎",
+                  "網路一直斷線", "信用卡忘記繳會怎樣", "手機掉到馬桶", "起床脖子好痛", "汽車電瓶沒電怎麼辦",
+                  "那個我家冰箱好像不冷了耶", "欸我那個機車發不動了", "手機一直自己重開機", "健保卡怎麼註冊", "水龍頭一直滴水",
+                  "麵包發霉了切掉還能吃嗎"] {
+            let r = reply(q)
+            XCTAssertNotNil(r.webQuery, "\(q) 應該上網查，卻回：\(r.turn.text)")
+        }
+        XCTAssertTrue(reply("前天我錄取醫學系了，真的，怎麼辦！").turn.text.contains("恭喜"))
+        XCTAssertTrue(reply("喜歡的人不喜歡我").turn.text.contains("難受"))
     }
 
     /// 語音輸入的「睡不好然後早上都爬不起來」是起床困難，不是不想醒來

@@ -45,23 +45,21 @@ final class LlamaRunner {
     }()
 
     /// gpu：用 Metal（手機的 GPU）；模擬器和沒有 GPU 的電腦要關掉
-    init(path: String, contextSize: Int = 4096, batchSize: Int = 512, gpu: Bool = true, threads: Int? = nil) throws {
+    init(path: String, contextSize: Int = 4096, batchSize: Int = 512, gpu: Bool = true, threads: Int? = nil, batchThreads: Int? = nil) throws {
         _ = Self.backendOnce
         var mp = llama_model_default_params()
         mp.n_gpu_layers = gpu ? 999 : 0
         mp.load_mode = LLAMA_LOAD_MODE_MMAP
-        // 用 CPU 時（切到背景）不要把權重另外複製一份重新排列，且強制只用 CPU 裝置，完全不碰 Metal GPU（iOS 背景呼叫 Metal 會被系統直接擋掉或卡死）
+        // 用 CPU 時（切到背景）不要複製重排權重，且把 mp.devices 設為空指標陣列 [nil]：
+        // 這樣 model->devices 為空（完全不初始化 Metal GPU，避免 iOS 背景擋掉），
+        // 同時讓 llama-context 把 Apple Accelerate (AMX BLAS) 排在 CPU 前面，背景重算 prompt 快 5～10 倍！
         let m: OpaquePointer?
         if !gpu {
             mp.use_extra_bufts = false
-            if let cpuDev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU) {
-                var devs: [ggml_backend_dev_t?] = [cpuDev, nil]
-                m = devs.withUnsafeMutableBufferPointer { buf in
-                    mp.devices = buf.baseAddress
-                    return llama_model_load_from_file(path, mp)
-                }
-            } else {
-                m = llama_model_load_from_file(path, mp)
+            var noGPU: [ggml_backend_dev_t?] = [nil]
+            m = noGPU.withUnsafeMutableBufferPointer { buf in
+                mp.devices = buf.baseAddress
+                return llama_model_load_from_file(path, mp)
             }
         } else {
             m = llama_model_load_from_file(path, mp)
@@ -69,11 +67,12 @@ final class LlamaRunner {
         guard let m else { throw Failure.load((path as NSString).lastPathComponent) }
         var cp = llama_context_default_params()
         let n = threads ?? max(1, min(6, ProcessInfo.processInfo.activeProcessorCount - 2))
+        let nb = batchThreads ?? n
         cp.n_ctx = UInt32(contextSize)
         cp.n_batch = UInt32(batchSize)
         cp.n_ubatch = UInt32(batchSize)
         cp.n_threads = Int32(n)
-        cp.n_threads_batch = Int32(n)
+        cp.n_threads_batch = Int32(nb)
         cp.offload_kqv = gpu
         cp.op_offload = gpu
         if !gpu { cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED }

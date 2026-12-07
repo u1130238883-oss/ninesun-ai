@@ -32,6 +32,7 @@ final class BackgroundWork {
         let nc = NotificationCenter.default
         nc.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { _ in
             LocalBrain.shared.setRunState(.inactive)
+            if current != nil { silence.ensurePlaying() }
         }
         nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { _ in
             LocalBrain.shared.setRunState(.background)
@@ -125,7 +126,7 @@ final class BackgroundWork {
     }
 }
 
-/// 無聲的音訊（使用 AVAudioPlayer 循環播放人耳聽不到的微弱背景 WAV，穩定保持 iOS 背景 CPU 持續運作直到答完，且不打斷音樂）
+/// 無聲的音訊（使用檔案型 AVAudioPlayer 循環播放人耳聽不到的 19Hz 次聲波微弱 WAV，穩定保持 iOS 背景 CPU 持續運作直到答完，且不打斷音樂）
 final class SilentAudio {
     private var player: AVAudioPlayer?
     private var running = false
@@ -143,34 +144,45 @@ final class SilentAudio {
             guard let self, self.running else { return }
             self.ensurePlaying()
         }
+        nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self, self.running else { return }
+            self.player = nil
+            self.ensurePlaying()
+        }
+    }
+
+    private func makePlayer() throws -> AVAudioPlayer {
+        let p: AVAudioPlayer
+        if let url = Self.silentWavURL {
+            p = try AVAudioPlayer(contentsOf: url)
+        } else {
+            p = try AVAudioPlayer(data: Self.silentWavData, fileTypeHint: AVFileType.wav.rawValue)
+        }
+        p.numberOfLoops = -1
+        p.volume = 0.05
+        p.prepareToPlay()
+        return p
     }
 
     func start() {
-        guard !running else { ensurePlaying(); return }
-        let session = AVAudioSession.sharedInstance()
-        do {
-            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-            try session.setActive(true)
-            let p = try AVAudioPlayer(data: Self.silentWavData)
-            p.numberOfLoops = -1
-            p.volume = 0.01
-            p.prepareToPlay()
-            if p.play() {
-                player = p
-                running = true
-            }
-        } catch {
-            return
-        }
+        running = true
+        ensurePlaying()
     }
 
     func ensurePlaying() {
         guard running else { return }
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-        try? session.setActive(true)
-        if let p = player, !p.isPlaying {
-            p.play()
+        do {
+            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try session.setActive(true)
+            if player == nil {
+                player = try makePlayer()
+            }
+            if let p = player, !p.isPlaying {
+                p.play()
+            }
+        } catch {
+            return
         }
     }
 
@@ -182,10 +194,20 @@ final class SilentAudio {
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
-    /// 1 秒 8000Hz 16-bit 單聲道 WAV（振幅 ±1 / 32767，人耳完全聽不到，但 CoreAudio 會維持有效音訊流）
+    private static let silentWavURL: URL? = {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("ninesun_keepalive.wav")
+        do {
+            try silentWavData.write(to: url, options: .atomic)
+            return url
+        } catch {
+            return nil
+        }
+    }()
+
+    /// 2 秒 44100Hz 16-bit 單聲道 WAV（19Hz 次聲波、振幅 32 / 32767，人耳與喇叭皆聽不到，但乘以 volume 0.05 後仍為非零 PCM，確保 CoreAudio 持續保活）
     private static let silentWavData: Data = {
-        let sampleRate: UInt32 = 8000
-        let numSamples: UInt32 = 8000
+        let sampleRate: UInt32 = 44_100
+        let numSamples: UInt32 = sampleRate * 2
         let dataSize: UInt32 = numSamples * 2
         let chunkSize: UInt32 = 36 + dataSize
         var d = Data(capacity: Int(44 + dataSize))
@@ -206,8 +228,9 @@ final class SilentAudio {
         appendLE(UInt16(16))       // BitsPerSample
         d.append(contentsOf: "data".utf8)
         appendLE(dataSize)
+        let twoPiF = 2.0 * Double.pi * 19.0 / Double(sampleRate)
         for i in 0..<Int(numSamples) {
-            let sample: Int16 = (i & 1) == 0 ? 1 : -1
+            let sample = Int16((sin(twoPiF * Double(i)) * 32.0).rounded())
             appendLE(sample)
         }
         return d

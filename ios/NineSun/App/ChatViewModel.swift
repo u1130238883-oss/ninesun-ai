@@ -604,10 +604,12 @@ final class ChatViewModel: ObservableObject {
         let system = role ? LocalBrain.roleplaySystem(character: roleCharacter, lang: "zh") : LocalBrain.system(lang: "zh")
         let user = role ? "跟我打個招呼，用兩三句話介紹你自己：你是誰、喜歡什麼樣的人。"
                         : LocalBrain.userMessage(question: "用兩句話介紹你自己，再說一個你覺得有趣的冷知識。")
+        let work = BackgroundWork.start()
         LocalBrain.shared.ask(modelPath: ModelStore.shared.path(m).path, system: system, history: [], user: user, mode: role ? .roleplay : .chat, lang: "zh",
                               onText: { t in DispatchQueue.main.async { self.brainTestResult = t } },
                               done: { result in
             DispatchQueue.main.async {
+                defer { work.end() }
                 self.brainTesting = false
                 switch result {
                 case .success(let r):

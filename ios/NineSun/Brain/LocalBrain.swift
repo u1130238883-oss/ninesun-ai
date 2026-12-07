@@ -64,14 +64,22 @@ final class LocalBrain {
     /// 要用的模型（換模型、或 GPU／CPU 換了就先釋放舊的再重讀，優先給更大的上下文長度）
     private func runner(_ path: String, gpu: Bool) throws -> LlamaRunner {
         if let r = runner, loadedPath == path, loadedGPU == gpu { return r }
-        lock.lock(); runner = nil; loadedPath = nil; lock.unlock()
-        let sizes = gpu ? [16384, 8192, 4096, 2048] : [8192, 4096, 2048]
-        let batch = gpu ? 512 : 256
-        let cpuThreads = max(2, min(4, ProcessInfo.processInfo.activeProcessorCount - 2))
+        // 在 lock 外面釋放舊模型，避免主執行緒呼叫 setRunState 時被阻塞
+        lock.lock(); let old = runner; runner = nil; loadedPath = nil; lock.unlock()
+        _ = old
+        // 背景用 4096 脈絡（搭配滑動視窗續寫仍無字數上限），記憶體減半、啟動更快；
+        // batch 512 讓 Apple AMX 一次算完 prompt，解碼用 2 顆效能核心避免小核心拖慢屏障
+        let sizes = gpu ? [16384, 8192, 4096, 2048] : [4096, 2048]
+        let batch = 512
+        let cores = ProcessInfo.processInfo.activeProcessorCount
+        let cpuDecodeThreads = max(1, min(2, cores))
+        let cpuBatchThreads = max(2, min(4, cores - 2))
         var lastError: Error = LlamaRunner.Failure.context
         for ctx in sizes {
             do {
-                let r = try LlamaRunner(path: path, contextSize: ctx, batchSize: batch, gpu: gpu, threads: gpu ? nil : cpuThreads)
+                let r = try LlamaRunner(path: path, contextSize: ctx, batchSize: batch, gpu: gpu,
+                                        threads: gpu ? nil : cpuDecodeThreads,
+                                        batchThreads: gpu ? nil : cpuBatchThreads)
                 lock.lock(); runner = r; loadedPath = path; loadedGPU = gpu; lock.unlock()
                 return r
             } catch {

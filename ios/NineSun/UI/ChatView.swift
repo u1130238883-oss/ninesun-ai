@@ -11,6 +11,9 @@ struct ChatView: View {
     /// 回答寫到一半往上滑去看前面：不要一直把畫面拉回最新的字；滑回最下面、按「↓」或送出新訊息時才再跟著
     @State private var follow = true
     @State private var track = ChatScrollTrack()
+    /// 預設顯示最新 80 則訊息（使用 VStack 精確排版，徹底避免 iOS 17/18/26 LazyVStack 配鍵盤＋scrollTo 畫面變空白）
+    @State private var visibleLimit = 80
+    private static let liveTurnID = UUID()
 
     private var quick: [String] {
         switch vm.language {
@@ -101,53 +104,57 @@ struct ChatView: View {
 
     // MARK: - 訊息
 
+    private var shownTurns: ArraySlice<ChatTurn> {
+        vm.turns.suffix(visibleLimit)
+    }
+
+    private func liveTurn(_ text: String) -> ChatTurn {
+        var t = ChatTurn(role: .echo, text: text.isEmpty ? "▮" : text + "▮")
+        t.id = Self.liveTurnID
+        return t
+    }
+
     private var messages: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(spacing: 14) {
-                    ForEach(vm.turns) { t in
+                // 使用 VStack 取代 LazyVStack：避免鍵盤展開＋串流更新＋scrollTo 時 LazyVStack 估算高度錯位導致整頁變空白
+                VStack(spacing: 14) {
+                    if vm.turns.count > visibleLimit {
+                        Button {
+                            visibleLimit += 80
+                        } label: {
+                            Text(T("載入更早的對話（還有 \(vm.turns.count - visibleLimit) 則）",
+                                   "Load earlier messages (\(vm.turns.count - visibleLimit) more)",
+                                   "Cargar mensajes anteriores (\(vm.turns.count - visibleLimit))",
+                                   "Carica messaggi precedenti (\(vm.turns.count - visibleLimit))"))
+                                .font(Theme.hud(11))
+                                .foregroundColor(Theme.hazard)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 6)
+                                .background(Slanted(skew: 6).fill(Theme.panel))
+                        }
+                    }
+                    ForEach(shownTurns) { t in
                         MessageBubble(turn: t).id(t.id)
                     }
                     if let s = vm.streaming {
-                        MessageBubble(turn: ChatTurn(role: .echo, text: s.isEmpty ? "▮" : s + "▮"), live: true)
+                        MessageBubble(turn: liveTurn(s), live: true)
                             .id("live")
                     }
                     Color.clear.frame(height: 4).id("bottom")
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 14)
-                // 內容在可見範圍裡的位置：用來知道使用者是不是還在最下面
-                .background(GeometryReader { g in
-                    Color.clear.preference(key: ChatContentFrameKey.self, value: g.frame(in: .named("chatScroll")))
-                })
+                .modifier(LegacyScrollFrameReporter())
             }
             .coordinateSpace(name: "chatScroll")
-            .background(GeometryReader { g in
-                Color.clear.preference(key: ChatViewportHeightKey.self, value: g.size.height)
-            })
-            .onPreferenceChange(ChatViewportHeightKey.self) { h in track.viewport = h }
-            .onPreferenceChange(ChatContentFrameKey.self) { f in
-                // 回答每 0.018 秒多幾個字：只要往上滑一點點（內容往下移）就馬上停止跟著，不能等滑超過某個距離——
-                // 不然下一個字一出來又被拉回去（第 493 版就是這樣）。往下滑回到最下面才再跟著。只是字變多（上緣不動）不算捲動。
-                let dy = f.minY - track.lastTop
-                let shrank = f.height < track.lastHeight - 0.5
-                track.lastTop = f.minY
-                track.lastHeight = f.height
-                // 內容變短（回答寫完、游標「▮」拿掉）時捲動區自己往下靠：不是使用者在滑
-                guard abs(dy) > 0.5, !shrank, Date() >= track.ignoreUntil else { return }
-                if dy > 0 {
-                    if follow { follow = false }
-                } else if f.maxY - track.viewport < 40, !track.dragging {
-                    if !follow { follow = true }
-                }
-            }
-            // iOS 18 以上：直接用系統的捲動狀態——手指在滑就不跟；放開時人在最下面才再跟
-            .modifier(ChatScrollPhaseWatcher(follow: $follow, track: track))
-            .scrollDismissesKeyboard(.immediately)
+            .modifier(ChatScrollWatcher(follow: $follow, track: track))
+            .scrollDismissesKeyboard(.interactively)
             .onChange(of: vm.turns.count) { _ in
-                // 自己送出新訊息：回到最下面、跟著回答；回答寫完時，只有本來就在最下面才捲
                 if vm.turns.last?.role == .user { follow = true }
-                if follow { scrollDown(proxy) }
+                if follow {
+                    DispatchQueue.main.async { scrollDown(proxy, animated: false) }
+                }
             }
             .onChange(of: vm.streaming) { _ in
                 if follow { scrollDown(proxy, animated: false) }
@@ -172,16 +179,15 @@ struct ChatView: View {
                     .accessibilityLabel("回到最新的訊息")
                 }
             }
-            // 點聊天內容或上下捲動都會把鍵盤收起來；按鈕照常可按
+            // 點聊天內容會把鍵盤收起來；按鈕照常可按
             .simultaneousGesture(TapGesture().onEnded { focused = false })
         }
     }
 
     private func scrollDown(_ proxy: ScrollViewProxy, animated: Bool = true) {
-        // 有動畫的捲動途中，位置一格一格變：這段時間不要拿來判斷「使用者滑走了」
-        if animated { track.ignoreUntil = Date().addingTimeInterval(0.45) }
+        if animated { track.ignoreUntil = Date().addingTimeInterval(0.35) }
         if animated {
-            withAnimation(.easeOut(duration: 0.25)) { proxy.scrollTo("bottom", anchor: .bottom) }
+            withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("bottom", anchor: .bottom) }
         } else {
             proxy.scrollTo("bottom", anchor: .bottom)
         }
@@ -270,7 +276,10 @@ struct ChatView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(quick, id: \.self) { q in
-                    Button { vm.send(q) } label: {
+                    Button {
+                        focused = false
+                        vm.send(q)
+                    } label: {
                         Text(q)
                             .font(.system(size: 13, weight: .heavy))
                             .foregroundColor(Theme.hazard)
@@ -326,35 +335,38 @@ struct ChatView: View {
     private func submit() {
         let t = input
         input = ""
+        focused = false
         vm.send(t)
     }
 }
 
-/// 訊號強度條。
+/// 訊號強度條（只在思考／接收中動畫，閒置不跑無謂計時器）。
 struct SignalBars: View {
     var active: Bool
     @State private var t = 0
     var body: some View {
         HStack(alignment: .bottom, spacing: 2) {
-            ForEach(0..<4) { i in
+            ForEach(0..<4, id: \.self) { i in
                 Rectangle()
                     .fill(active || (t + i) % 4 != 0 ? Theme.hazard : Theme.panelHi)
                     .frame(width: 4, height: CGFloat(6 + i * 4))
             }
         }
-        .onReceive(Timer.publish(every: 0.15, on: .main, in: .common).autoconnect()) { _ in t += 1 }
+        .onReceive(Timer.publish(every: 0.2, on: .main, in: .common).autoconnect()) { _ in
+            if !active { t += 1 }
+        }
     }
 }
 
 // MARK: - 捲動位置（回答寫到一半往上滑時，不要一直被拉回最下面）
 
-/// 聊天內容在可見範圍裡的位置（座標系是捲動區本身）
+/// 聊天內容在可見範圍裡的位置（僅 iOS 17 以下備援使用）
 private struct ChatContentFrameKey: PreferenceKey {
     static let defaultValue: CGRect = .zero
     static func reduce(value: inout CGRect, nextValue: () -> CGRect) { value = nextValue() }
 }
 
-/// 捲動區看得到的高度
+/// 捲動區看得到的高度（僅 iOS 17 以下備援使用）
 private struct ChatViewportHeightKey: PreferenceKey {
     static let defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
@@ -365,16 +377,26 @@ private final class ChatScrollTrack {
     var lastTop: CGFloat = 0
     var lastHeight: CGFloat = 0
     var viewport: CGFloat = 0
-    /// 手指正在滑（iOS 18 以上才知道）
     var dragging = false
-    /// 人在最下面（iOS 18 以上由系統的捲動位置算）
     var atBottom = true
-    /// 程式自己有動畫地捲到最下面時，這段時間的位置變化不算使用者滑走
     var ignoreUntil = Date.distantPast
 }
 
-/// iOS 18 以上用系統的捲動狀態判斷使用者是不是在滑；舊的系統什麼都不做（靠上面的位置判斷）
-private struct ChatScrollPhaseWatcher: ViewModifier {
+/// 僅在 iOS 17 以下掛上 GeometryReader 偏好鍵；iOS 18 以上完全不用 GeometryReader，避免每幀觸發多餘版面重算
+private struct LegacyScrollFrameReporter: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content
+        } else {
+            content.background(GeometryReader { g in
+                Color.clear.preference(key: ChatContentFrameKey.self, value: g.frame(in: .named("chatScroll")))
+            })
+        }
+    }
+}
+
+/// iOS 18 以上直接用系統的 onScrollGeometryChange / onScrollPhaseChange；iOS 17 以下退回偏好鍵偵測
+private struct ChatScrollWatcher: ViewModifier {
     @Binding var follow: Bool
     let track: ChatScrollTrack
 
@@ -400,6 +422,22 @@ private struct ChatScrollPhaseWatcher: ViewModifier {
                 }
         } else {
             content
+                .background(GeometryReader { g in
+                    Color.clear.preference(key: ChatViewportHeightKey.self, value: g.size.height)
+                })
+                .onPreferenceChange(ChatViewportHeightKey.self) { h in track.viewport = h }
+                .onPreferenceChange(ChatContentFrameKey.self) { f in
+                    let dy = f.minY - track.lastTop
+                    let shrank = f.height < track.lastHeight - 0.5
+                    track.lastTop = f.minY
+                    track.lastHeight = f.height
+                    guard abs(dy) > 0.5, !shrank, Date() >= track.ignoreUntil else { return }
+                    if dy > 0 {
+                        if follow { follow = false }
+                    } else if f.maxY - track.viewport < 40, !track.dragging {
+                        if !follow { follow = true }
+                    }
+                }
         }
     }
 }

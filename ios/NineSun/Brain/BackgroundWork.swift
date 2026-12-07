@@ -1,4 +1,5 @@
 import AVFoundation
+import SwiftUI
 import UIKit
 import UserNotifications
 
@@ -25,10 +26,11 @@ final class BackgroundWork {
         }
     }
 
-    /// App 啟動時註冊前景／背景狀態監聽與通知權限
+    /// App 啟動時註冊前景／背景狀態監聽、預先建立靜音檔（不卡主執行緒）與通知權限
     static func setUp() {
         UNUserNotificationCenter.current().delegate = notificationDelegate
         requestNotificationPermissionIfNeeded()
+        silence.warmUp()
         let nc = NotificationCenter.default
         nc.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { _ in
             LocalBrain.shared.setRunState(.inactive)
@@ -44,7 +46,23 @@ final class BackgroundWork {
         LocalBrain.shared.setRunState(UIApplication.shared.applicationState == .active ? .active : .background)
     }
 
-    /// 開始寫一則回答（先掛上新的再結束舊的，避免切換期間靜音音訊中斷）
+    /// SwiftUI scenePhase 備援同步，確保前後台狀態切換絕不漏接
+    static func scenePhaseChanged(_ phase: ScenePhase) {
+        switch phase {
+        case .active:
+            LocalBrain.shared.setRunState(.active)
+        case .inactive:
+            LocalBrain.shared.setRunState(.inactive)
+            if current != nil { silence.ensurePlaying() }
+        case .background:
+            LocalBrain.shared.setRunState(.background)
+            if current != nil { silence.ensurePlaying() }
+        @unknown default:
+            break
+        }
+    }
+
+    /// 開始寫一則回答（先掛上新的再結束舊的，避免切換期間靜音音訊中斷；音訊啟動放背景佇列，送出訊息絕不卡頓）
     static func start() -> BackgroundWork {
         let w = BackgroundWork()
         let setup = {
@@ -126,51 +144,70 @@ final class BackgroundWork {
     }
 }
 
-/// 無聲的音訊（使用檔案型 AVAudioPlayer 循環播放人耳聽不到的 19Hz 次聲波微弱 WAV，穩定保持 iOS 背景 CPU 持續運作直到答完，且不打斷音樂）
+/// 無聲的音訊（所有 AVAudioSession/AVAudioPlayer 操作都在專屬背景佇列執行，絕不卡主執行緒；
+/// 播放 48kHz 18Hz 次聲波微弱 WAV 穩定保活，且播放中不重複重設 AVAudioSession）
 final class SilentAudio {
+    private let audioQueue = DispatchQueue(label: "ninesun.audio", qos: .userInitiated)
     private var player: AVAudioPlayer?
     private var running = false
 
     init() {
         let nc = NotificationCenter.default
-        nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
-            guard let self, self.running,
+        nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: nil) { [weak self] note in
+            guard let self,
                   let info = note.userInfo,
                   let raw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
                   AVAudioSession.InterruptionType(rawValue: raw) == .ended else { return }
             self.ensurePlaying()
         }
-        nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] _ in
-            guard let self, self.running else { return }
-            self.ensurePlaying()
+        nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: nil) { [weak self] _ in
+            self?.ensurePlaying()
         }
-        nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
-            guard let self, self.running else { return }
-            self.player = nil
-            self.ensurePlaying()
+        nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: nil) { [weak self] _ in
+            guard let self else { return }
+            self.audioQueue.async {
+                self.player = nil
+                self.startLocked()
+            }
         }
     }
 
-    private func makePlayer() throws -> AVAudioPlayer {
-        let p: AVAudioPlayer
-        if let url = Self.silentWavURL {
-            p = try AVAudioPlayer(contentsOf: url)
-        } else {
-            p = try AVAudioPlayer(data: Self.silentWavData, fileTypeHint: AVFileType.wav.rawValue)
+    /// 啟動時在背景先生成並寫好暫存 WAV，按送出時零延遲
+    func warmUp() {
+        audioQueue.async {
+            _ = Self.silentWavURL
         }
-        p.numberOfLoops = -1
-        p.volume = 0.05
-        p.prepareToPlay()
-        return p
     }
 
     func start() {
-        running = true
-        ensurePlaying()
+        audioQueue.async {
+            self.running = true
+            self.startLocked()
+        }
     }
 
     func ensurePlaying() {
+        audioQueue.async {
+            guard self.running else { return }
+            // 已經在播就絕不重設 AVAudioSession，避免背景切換時自己中斷自己
+            if let p = self.player, p.isPlaying { return }
+            self.startLocked()
+        }
+    }
+
+    func stop() {
+        audioQueue.async {
+            guard self.running else { return }
+            self.running = false
+            self.player?.stop()
+            self.player = nil
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+    }
+
+    private func startLocked() {
         guard running else { return }
+        if let p = player, p.isPlaying { return }
         let session = AVAudioSession.sharedInstance()
         do {
             try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
@@ -186,16 +223,22 @@ final class SilentAudio {
         }
     }
 
-    func stop() {
-        guard running else { return }
-        running = false
-        player?.stop()
-        player = nil
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    private func makePlayer() throws -> AVAudioPlayer {
+        let p: AVAudioPlayer
+        if let url = Self.silentWavURL {
+            p = try AVAudioPlayer(contentsOf: url)
+        } else {
+            p = try AVAudioPlayer(data: Self.silentWavData, fileTypeHint: AVFileType.wav.rawValue)
+        }
+        p.numberOfLoops = -1
+        p.volume = 0.02
+        p.prepareToPlay()
+        return p
     }
 
     private static let silentWavURL: URL? = {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("ninesun_keepalive.wav")
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("ninesun_keepalive_48k.wav")
+        if FileManager.default.fileExists(atPath: url.path) { return url }
         do {
             try silentWavData.write(to: url, options: .atomic)
             return url
@@ -204,9 +247,9 @@ final class SilentAudio {
         }
     }()
 
-    /// 2 秒 44100Hz 16-bit 單聲道 WAV（19Hz 次聲波、振幅 32 / 32767，人耳與喇叭皆聽不到，但乘以 volume 0.05 後仍為非零 PCM，確保 CoreAudio 持續保活）
+    /// 2 秒 48000Hz（iPhone 原生硬體採樣率）16-bit 單聲道 WAV（18Hz 次聲波、振幅 160 / 32767，人耳與喇叭完全聽不到但維持非零音訊流）
     private static let silentWavData: Data = {
-        let sampleRate: UInt32 = 44_100
+        let sampleRate: UInt32 = 48_000
         let numSamples: UInt32 = sampleRate * 2
         let dataSize: UInt32 = numSamples * 2
         let chunkSize: UInt32 = 36 + dataSize
@@ -228,9 +271,9 @@ final class SilentAudio {
         appendLE(UInt16(16))       // BitsPerSample
         d.append(contentsOf: "data".utf8)
         appendLE(dataSize)
-        let twoPiF = 2.0 * Double.pi * 19.0 / Double(sampleRate)
+        let twoPiF = 2.0 * Double.pi * 18.0 / Double(sampleRate)
         for i in 0..<Int(numSamples) {
-            let sample = Int16((sin(twoPiF * Double(i)) * 32.0).rounded())
+            let sample = Int16((sin(twoPiF * Double(i)) * 160.0).rounded())
             appendLE(sample)
         }
         return d

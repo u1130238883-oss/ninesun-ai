@@ -75,7 +75,6 @@ final class LlamaRunner {
         cp.n_threads_batch = Int32(nb)
         cp.offload_kqv = gpu
         cp.op_offload = gpu
-        if !gpu { cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED }
         guard let c = llama_init_from_model(m, cp) else { llama_model_free(m); throw Failure.context }
         guard let v = llama_model_get_vocab(m) else { llama_free(c); llama_model_free(m); throw Failure.load("vocab") }
         model = m; ctx = c; vocab = v
@@ -86,6 +85,44 @@ final class LlamaRunner {
     deinit {
         llama_free(ctx)
         llama_model_free(model)
+    }
+
+    /// 跨 GPU ↔ CPU 切換時保留的 KV 快取快照
+    struct SavedState {
+        let tokens: [llama_token]
+        let data: Data
+    }
+
+    /// 匯出目前序列 0 的 KV 快取（iOS 統一記憶體直接 memcpy，不呼叫 Metal GPU，背景安全且僅約數十毫秒）
+    func exportState(maxBytes: Int = 180_000_000) -> SavedState? {
+        guard !cached.isEmpty else { return nil }
+        let sz = llama_state_seq_get_size(ctx, 0)
+        guard sz > 0, sz <= maxBytes else { return nil }
+        var data = Data(count: sz)
+        let wrote = data.withUnsafeMutableBytes { raw -> Int in
+            guard let p = raw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+            return llama_state_seq_get_data(ctx, p, sz, 0)
+        }
+        guard wrote > 0 else { return nil }
+        if wrote < data.count { data.count = wrote }
+        return SavedState(tokens: cached, data: data)
+    }
+
+    /// 把先前匯出的 KV 快取直接載入目前工作區，失敗時清空快取退回一般重算
+    @discardableResult
+    func importState(_ state: SavedState) -> Bool {
+        guard !state.tokens.isEmpty, state.tokens.count < contextSize else { return false }
+        let read = state.data.withUnsafeBytes { raw -> Int in
+            guard let p = raw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+            return llama_state_seq_set_data(ctx, p, state.data.count, 0)
+        }
+        if read > 0 {
+            cached = state.tokens
+            return true
+        }
+        cached = []
+        llama_memory_clear(llama_get_memory(ctx), true)
+        return false
     }
 
     /// 照這個模型自己的對話格式把對話排好（Qwen 是 ChatML、Gemma 是 <start_of_turn>、Llama 3 是 <|start_header_id|>…）。

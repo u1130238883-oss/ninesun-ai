@@ -47,10 +47,15 @@ struct TVAvatar: View {
             Circle().fill(Theme.ink).frame(width: s * 0.1).position(x: s * 0.88, y: s * 0.66)
         }
         .frame(width: s, height: s)
-        .onReceive(Timer.publish(every: 0.08, on: .main, in: .common).autoconnect()) { _ in
-            phase += 1
-            if Int(phase) % 40 == 0 { blink = true }
-            if Int(phase) % 40 == 2 { blink = false }
+        .onReceive(Timer.publish(every: 0.16, on: .main, in: .common).autoconnect()) { _ in
+            if mood != .idle {
+                phase += 1
+            } else {
+                phase += 0.5
+            }
+            let tick = Int(phase)
+            let wantBlink = (tick % 24 == 0)
+            if wantBlink != blink { blink = wantBlink }
         }
     }
 

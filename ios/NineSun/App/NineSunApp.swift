@@ -18,6 +18,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 @main
 struct NineSunApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var vm = ChatViewModel()
     /// 一開 App 就把下載接回來（上次還沒下載完的）
     private let models = ModelStore.shared
@@ -37,6 +38,9 @@ struct NineSunApp: App {
             .environmentObject(vm)
             .preferredColorScheme(.dark)
             .onAppear { vm.boot() }
+            .onChange(of: scenePhase) { phase in
+                BackgroundWork.scenePhaseChanged(phase)
+            }
         }
     }
 }

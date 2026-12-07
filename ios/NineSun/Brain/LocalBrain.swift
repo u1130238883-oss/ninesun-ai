@@ -61,16 +61,23 @@ final class LocalBrain {
     /// 馬上放掉（等它真的放掉才回來；畫圖前用，記憶體才夠）。不能在大腦自己的佇列上叫
     func unloadNow() { queue.sync { self.lock.lock(); self.runner = nil; self.loadedPath = nil; self.lock.unlock() } }
 
-    /// 要用的模型（換模型、或 GPU／CPU 換了就先釋放舊的再重讀，優先給更大的上下文長度）
+    /// 要用的模型（換模型、或 GPU／CPU 換了就先匯出 KV 快取、釋放舊模型再重讀並還原快取，免重算 prompt）
     private func runner(_ path: String, gpu: Bool) throws -> LlamaRunner {
         if let r = runner, loadedPath == path, loadedGPU == gpu { return r }
-        // 在 lock 外面釋放舊模型，避免主執行緒呼叫 setRunState 時被阻塞
-        lock.lock(); let old = runner; runner = nil; loadedPath = nil; lock.unlock()
-        _ = old
-        // 背景用 4096 脈絡（搭配滑動視窗續寫仍無字數上限），記憶體減半、啟動更快；
-        // batch 512 讓 Apple AMX 一次算完 prompt，解碼用 2 顆效能核心避免小核心拖慢屏障
-        let sizes = gpu ? [16384, 8192, 4096, 2048] : [4096, 2048]
-        let batch = 512
+        // 在 lock 外面先匯出 KV 快取並明確釋放舊模型，避免主執行緒被鎖住，也避免新舊模型同時佔記憶體
+        lock.lock()
+        var old = runner
+        let sameModel = (loadedPath == path)
+        runner = nil
+        loadedPath = nil
+        lock.unlock()
+        let saved = sameModel ? old?.exportState() : nil
+        old = nil
+
+        // 背景優先 4096 脈絡（若既有對話已超過 3500 tokens 才先試 8192）；搭配滑動視窗續寫仍無字數上限
+        let needLargerBG = (saved?.tokens.count ?? 0) + 512 > 4096
+        let sizes = gpu ? [16384, 8192, 4096, 2048] : (needLargerBG ? [8192, 4096, 2048] : [4096, 2048])
+        let batch = gpu ? 512 : 128
         let cores = ProcessInfo.processInfo.activeProcessorCount
         let cpuDecodeThreads = max(1, min(2, cores))
         let cpuBatchThreads = max(2, min(4, cores - 2))
@@ -80,6 +87,7 @@ final class LocalBrain {
                 let r = try LlamaRunner(path: path, contextSize: ctx, batchSize: batch, gpu: gpu,
                                         threads: gpu ? nil : cpuDecodeThreads,
                                         batchThreads: gpu ? nil : cpuBatchThreads)
+                if let saved { r.importState(saved) }
                 lock.lock(); runner = r; loadedPath = path; loadedGPU = gpu; lock.unlock()
                 return r
             } catch {
@@ -90,7 +98,7 @@ final class LocalBrain {
     }
 
     /// 問大腦。onText：寫到哪就回呼到哪；done：寫完或失敗（在背景執行緒）。
-    /// 寫到一半切到背景或鎖螢幕：自動在背景以純 CPU mmap 接著從寫好的進度繼續生成到自然結束，回到前景再無縫切回 GPU。
+    /// 寫到一半切到背景或鎖螢幕：自動匯出 KV 快取並在背景以純 CPU mmap 無縫接著生成到自然結束，回到前景再切回 GPU。
     /// 若單一脈絡視窗寫滿仍未自然收尾，會自動滑動視窗續寫直到模型自己說完，不會中途截斷。
     func ask(modelPath: String, system: String, history: [Turn], user: String, mode: Mode, lang: String,
              onText: @escaping (String) -> Void, done: @escaping (Swift.Result<LlamaRunner.Result, Error>) -> Void) {
@@ -116,11 +124,11 @@ final class LocalBrain {
             do {
                 while true {
                     if self.isCancelled { finish(0); return }
-                    // 剛失去焦點（例如拉下控制中心）時稍微等一下，若馬上回到前景就繼續用 GPU；進背景就立刻切純 CPU
+                    // 剛失去焦點時短等 0.15 秒，確認進背景後立刻切純 CPU 接手（不再白等）
                     if self.currentRunState == .inactive {
-                        let deadline = Date().addingTimeInterval(0.35)
+                        let deadline = Date().addingTimeInterval(0.15)
                         while self.currentRunState == .inactive && !self.isCancelled && Date() < deadline {
-                            Thread.sleep(forTimeInterval: 0.05)
+                            Thread.sleep(forTimeInterval: 0.03)
                         }
                         if self.isCancelled { finish(0); return }
                     }

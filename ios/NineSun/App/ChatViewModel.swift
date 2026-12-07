@@ -100,6 +100,50 @@ final class ChatViewModel: ObservableObject {
         return ModelStore.shared.path(m).path
     }
 
+    private let streamLock = NSLock()
+    private var pendingStream: String?
+    private var streamFlushScheduled = false
+    private var lastStreamUpdate = Date.distantPast
+    private var streamGeneration = 0
+
+    /// 節流串流文字更新（最高約每秒 15 次），避免每個 token 都逼 SwiftUI 重算整個聊天畫面造成輸入後卡頓
+    private func streamUpdate(_ text: String, generation: Int) {
+        guard !text.isEmpty else { return }
+        streamLock.lock()
+        pendingStream = text
+        let shouldSchedule = !streamFlushScheduled
+        let delay = max(0, 0.065 - Date().timeIntervalSince(lastStreamUpdate))
+        if shouldSchedule { streamFlushScheduled = true }
+        streamLock.unlock()
+        guard shouldSchedule else { return }
+        let flush = { [weak self] in
+            guard let self else { return }
+            self.streamLock.lock()
+            let latest = self.pendingStream
+            self.pendingStream = nil
+            self.streamFlushScheduled = false
+            self.lastStreamUpdate = Date()
+            let curGen = self.streamGeneration
+            self.streamLock.unlock()
+            guard curGen == generation, self.thinking, let latest, !latest.isEmpty else { return }
+            self.streaming = latest
+        }
+        if delay <= 0.001 {
+            DispatchQueue.main.async(execute: flush)
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: flush)
+        }
+    }
+
+    private func nextStreamGeneration() -> Int {
+        streamLock.lock()
+        streamGeneration += 1
+        pendingStream = nil
+        let g = streamGeneration
+        streamLock.unlock()
+        return g
+    }
+
     init() {
         options = load("options") ?? SamplingOptions()
         profile = load("profile") ?? UserProfile()
@@ -448,11 +492,12 @@ final class ChatViewModel: ObservableObject {
     /// 直接問開源模型：只給前面的對話和這句話，沒有系統指示；回答原樣顯示（只拿掉模型的思考過程和控制字）
     private func rawBrain(_ text: String, brain: String) {
         let model = ModelStore.shared.readyModel?.name ?? "開源模型"
+        let gen = nextStreamGeneration()
         streaming = LocalBrain.shared.isLoaded ? "🧠 \(model)…" : "🧠 \(model) 讀取中…（第一次要幾秒）"
         let past = turns.dropLast().suffix(6).filter { !$0.text.isEmpty }.map { LocalBrain.Turn(fromUser: $0.role == .user, text: $0.text) }
         let work = BackgroundWork.start()
         LocalBrain.shared.ask(modelPath: brain, system: "", history: Array(past), user: text, mode: .chat, lang: "raw",
-                              onText: { t in DispatchQueue.main.async { if !t.isEmpty { self.streaming = t } } },
+                              onText: { [weak self] t in self?.streamUpdate(t, generation: gen) },
                               done: { result in
             DispatchQueue.main.async {
                 defer { work.end() }
@@ -523,6 +568,7 @@ final class ChatViewModel: ObservableObject {
     private func brainAnswer(_ question: String, facts: String = "", evidence: [String] = [], reading: String = "", hint: String = "",
                              notes: String = "", mode: LocalBrain.Mode, lang L: Lang, brain: String, card: FortuneCard? = nil, query: String? = nil,
                              note: String = "", onFail: @escaping (String) -> Void) {
+        let gen = nextStreamGeneration()
         thinking = true
         streaming = LocalBrain.shared.isLoaded ? "🧠 想一想…" : "🧠 NineSun 的大腦醒來中…（第一次要幾秒）"
         let past = turns.dropLast().suffix(6).filter { !$0.text.isEmpty }.map { LocalBrain.Turn(fromUser: $0.role == .user, text: $0.text) }
@@ -536,7 +582,7 @@ final class ChatViewModel: ObservableObject {
         // 切到別的 App 也繼續寫
         let work = BackgroundWork.start()
         LocalBrain.shared.ask(modelPath: brain, system: system, history: Array(past), user: user, mode: mode, lang: L.rawValue,
-                              onText: { t in DispatchQueue.main.async { if !t.isEmpty { self.streaming = LocalBrain.noKiss(t) } } },
+                              onText: { [weak self] t in self?.streamUpdate(LocalBrain.noKiss(t), generation: gen) },
                               done: { result in
             DispatchQueue.main.async {
                 defer { work.end() }
@@ -550,9 +596,11 @@ final class ChatViewModel: ObservableObject {
                     turn.query = query
                     self.finish(turn)
                 case .success:
+                    _ = self.nextStreamGeneration()
                     self.streaming = ""
                     onFail("沒有寫出東西")
                 case .failure(let e):
+                    _ = self.nextStreamGeneration()
                     self.streaming = ""
                     onFail("\(e)")
                 }
@@ -562,6 +610,7 @@ final class ChatViewModel: ObservableObject {
 
     /// 成人模式的角色扮演：前面的對話一起給大腦，接著劇情寫
     private func roleplay(_ text: String, _ L: Lang, brain: String) {
+        let gen = nextStreamGeneration()
         thinking = true
         streaming = LocalBrain.shared.isLoaded ? "…" : "🧠 NineSun 的大腦醒來中…（第一次要幾秒）"
         let past = turns.dropLast().suffix(12).filter { !$0.text.isEmpty }.map { LocalBrain.Turn(fromUser: $0.role == .user, text: $0.text) }
@@ -570,11 +619,11 @@ final class ChatViewModel: ObservableObject {
         let user = LocalBrain.roleplayUser(text, character: roleCharacter, lang: L.rawValue)
         let work = BackgroundWork.start()
         LocalBrain.shared.ask(modelPath: brain, system: system, history: Array(past), user: user, mode: .roleplay, lang: L.rawValue,
-                              onText: { t in
+                              onText: { [weak self] t in
             // 大腦寫到未成年的內容：馬上停、不顯示
             if AdultGuard.crosses(t) { LocalBrain.shared.cancel(); return }
             let shown = LocalBrain.dropNarration(t, question: text, partial: true)
-            DispatchQueue.main.async { if !t.isEmpty { self.streaming = LocalBrain.noKiss(shown) } }
+            self?.streamUpdate(LocalBrain.noKiss(shown), generation: gen)
         },
                               done: { result in
             DispatchQueue.main.async {
@@ -843,6 +892,7 @@ final class ChatViewModel: ObservableObject {
     /// 打字的泡泡換成正式的訊息：同一瞬間換掉、不做淡入動畫。
     /// （以前先拿掉打字泡泡、再用動畫淡入新訊息，中間那一下是空的，畫面會閃黑一下、捲動位置也會跳）
     private func finish(_ turn: ChatTurn, notify: Bool = true) {
+        _ = nextStreamGeneration()
         var turn = turn
         if turn.role == .echo { turn.text = LocalBrain.noKiss(turn.text) }
         var tx = Transaction()

@@ -111,9 +111,10 @@ final class LocalBrain {
             var cut = false
             var tokens = 0
             var switches = 0
-            let maxSwitches = 16
+            let maxSwitches = 24
             var continuations = 0
             let maxContinuations = 8
+            var forceCPUOnce = false
             let started = Date()
             func finish(_ promptTokens: Int) {
                 let tidied = Self.tidy(written, lang: lang)
@@ -132,7 +133,8 @@ final class LocalBrain {
                         }
                         if self.isCancelled { finish(0); return }
                     }
-                    var wantGPU = self.isActive
+                    var wantGPU = self.isActive && !forceCPUOnce
+                    forceCPUOnce = false
                     let res: LlamaRunner.Result
                     do {
                         var r = try self.runner(modelPath, gpu: wantGPU)
@@ -149,7 +151,9 @@ final class LocalBrain {
                                              onText: { onText(Self.tidy(sofar + $0, lang: lang)) })
                     } catch {
                         self.lock.lock(); self.runner = nil; self.loadedPath = nil; self.lock.unlock()
-                        if wantGPU && !self.isActive && !self.isCancelled && switches < maxSwitches {
+                        // GPU 在即將進背景時可能早於 willResignActive 被 iOS 撤銷：強制改用 CPU 接手續寫，絕不中途失敗
+                        if wantGPU && !self.isCancelled && switches + 1 < maxSwitches {
+                            forceCPUOnce = true
                             switches += 1
                             continue
                         }
@@ -159,12 +163,19 @@ final class LocalBrain {
                     tokens += res.tokens
                     cut = res.cut
                     let underBudget = most.map { tokens < $0 } ?? true
-                    // 1) 前背景切換中斷：釋放舊裝置、切到新裝置接著寫
+                    // 1) Metal 運算失敗（早於系統通知就進背景）：立刻卸載壞掉的 GPU 並切純 CPU 接續寫完
+                    if res.decodeFailed && !self.isCancelled && switches + 1 < maxSwitches && underBudget {
+                        self.lock.lock(); self.runner = nil; self.loadedPath = nil; self.lock.unlock()
+                        if wantGPU { forceCPUOnce = true }
+                        switches += 1
+                        continue
+                    }
+                    // 2) 前背景切換中斷：釋放舊裝置、切到新裝置接著寫
                     if res.interrupted && !self.isCancelled && switches + 1 < maxSwitches && underBudget && (res.tokens > 0 || wantGPU != self.isActive) {
                         switches += 1
                         continue
                     }
-                    // 2) 脈絡視窗寫滿但模型還沒自然結束（EOG）：自動滑動視窗繼續寫完，絕不硬生生截斷
+                    // 3) 脈絡視窗寫滿但模型還沒自然結束（EOG）：自動滑動視窗繼續寫完，絕不硬生生截斷
                     if res.cut && !self.isCancelled && most == nil && res.tokens > 0 && continuations < maxContinuations {
                         continuations += 1
                         continue

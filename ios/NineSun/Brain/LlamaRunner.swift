@@ -23,6 +23,8 @@ final class LlamaRunner {
         var seconds: Double
         /// 沒寫完就停了（被叫停、或運算失敗——例如切到背景，系統不讓用 GPU）：text 是停之前寫好的
         var interrupted = false
+        /// 運算本身回傳非零錯誤（例如 Metal 剛被背景撤銷，或導入的 KV 快取與架構不相容）
+        var decodeFailed = false
         /// 寫到字數上限還沒寫完（模型自己沒有說「我寫完了」）：最後一句可能只有半句，交給 LocalBrain.complete 收尾
         var cut = false
         var tokensPerSecond: Double { seconds > 0 ? Double(tokens) / seconds : 0 }
@@ -202,6 +204,7 @@ final class LlamaRunner {
         }
         cached = []
         var i = keep
+        var retriedClean = false
         while i < tokens.count {
             if shouldStop() {
                 return Result(text: "", promptTokens: promptTokens, tokens: 0,
@@ -209,7 +212,18 @@ final class LlamaRunner {
             }
             let n = min(batchSize, tokens.count - i)
             let rc = tokens.withUnsafeMutableBufferPointer { b in llama_decode(ctx, llama_batch_get_one(b.baseAddress! + i, Int32(n))) }
-            if rc != 0 { cached = []; llama_memory_clear(mem, true); throw Failure.decode(rc) }
+            if rc != 0 {
+                cached = []
+                llama_memory_clear(mem, true)
+                // 若是沿用跨裝置匯入的 KV 快取失敗，清空後改從頭乾淨重算一次
+                if keep > 0 && !retriedClean {
+                    retriedClean = true
+                    keep = 0
+                    i = 0
+                    continue
+                }
+                throw Failure.decode(rc)
+            }
             i += n
         }
         cached = tokens
@@ -231,6 +245,7 @@ final class LlamaRunner {
         var text = ""
         var produced = 0
         var interrupted = false
+        var decodeFailed = false
         var ended = false   // 模型自己寫完了（結束記號或對話結束的字）
         let limit = maxTokens.map { $0 + grace } ?? Int.max
         while produced < limit {
@@ -255,11 +270,17 @@ final class LlamaRunner {
             }
             if tokens.count + produced >= contextSize - 1 { break }
             let rc = llama_decode(ctx, llama_batch_get_one(&t, 1))
-            if rc != 0 { cached = []; llama_memory_clear(llama_get_memory(ctx), true); interrupted = true; break }
+            if rc != 0 {
+                cached = []
+                llama_memory_clear(llama_get_memory(ctx), true)
+                interrupted = true
+                decodeFailed = true
+                break
+            }
             cached.append(t)
         }
-        return Result(text: text, promptTokens: promptTokens, tokens: produced, seconds: Date().timeIntervalSince(started), interrupted: interrupted,
-                      cut: !ended && !interrupted)
+        return Result(text: text, promptTokens: promptTokens, tokens: produced, seconds: Date().timeIntervalSince(started),
+                      interrupted: interrupted, decodeFailed: decodeFailed, cut: !ended && !interrupted)
     }
 
     /// 這段字停在一句話的結尾（句號、問號、驚嘆號、換行，後面可以跟著引號或括號）

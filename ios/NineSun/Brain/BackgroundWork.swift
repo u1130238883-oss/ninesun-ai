@@ -145,10 +145,13 @@ final class BackgroundWork {
 }
 
 /// 無聲的音訊（所有 AVAudioSession/AVAudioPlayer 操作都在專屬背景佇列執行，絕不卡主執行緒；
-/// 播放 48kHz 18Hz 次聲波微弱 WAV 穩定保活，且播放中不重複重設 AVAudioSession）
+/// 播放 48kHz 20Hz（-36 dBFS，遠高於 iOS -66 dBFS 靜音判定門檻、但低於人耳與喇叭可聽門檻）的無縫 3 秒 WAV，
+/// 並附 1.7 秒 watchdog 偵測音訊流是否假活卡住，必要時自動重建）
 final class SilentAudio {
     private let audioQueue = DispatchQueue(label: "ninesun.audio", qos: .userInitiated)
     private var player: AVAudioPlayer?
+    private var watchdog: DispatchSourceTimer?
+    private var lastPlaybackTime: TimeInterval = -1
     private var running = false
 
     init() {
@@ -183,13 +186,13 @@ final class SilentAudio {
         audioQueue.async {
             self.running = true
             self.startLocked()
+            self.startWatchdogLocked()
         }
     }
 
     func ensurePlaying() {
         audioQueue.async {
             guard self.running else { return }
-            // 已經在播就絕不重設 AVAudioSession，避免背景切換時自己中斷自己
             if let p = self.player, p.isPlaying { return }
             self.startLocked()
         }
@@ -199,10 +202,44 @@ final class SilentAudio {
         audioQueue.async {
             guard self.running else { return }
             self.running = false
+            self.stopWatchdogLocked()
             self.player?.stop()
             self.player = nil
+            self.lastPlaybackTime = -1
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         }
+    }
+
+    private func startWatchdogLocked() {
+        guard watchdog == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: audioQueue)
+        // 3.0 秒循環 WAV 配 1.7 秒檢查週期（互質），只要在播放 currentTime 必然往前走
+        timer.schedule(deadline: .now() + 1.7, repeating: 1.7)
+        timer.setEventHandler { [weak self] in
+            guard let self, self.running else { return }
+            if let p = self.player, p.isPlaying {
+                let t = p.currentTime
+                if self.lastPlaybackTime >= 0 && abs(t - self.lastPlaybackTime) < 0.01 {
+                    // 音訊路由切換後偶爾會回報 isPlaying 但實際停住：重建播放器
+                    p.stop()
+                    self.player = nil
+                    self.lastPlaybackTime = -1
+                    self.startLocked()
+                } else {
+                    self.lastPlaybackTime = t
+                }
+            } else {
+                self.lastPlaybackTime = -1
+                self.startLocked()
+            }
+        }
+        timer.resume()
+        watchdog = timer
+    }
+
+    private func stopWatchdogLocked() {
+        watchdog?.cancel()
+        watchdog = nil
     }
 
     private func startLocked() {
@@ -216,7 +253,9 @@ final class SilentAudio {
                 player = try makePlayer()
             }
             if let p = player, !p.isPlaying {
-                p.play()
+                if p.play() {
+                    lastPlaybackTime = p.currentTime
+                }
             }
         } catch {
             return
@@ -231,13 +270,14 @@ final class SilentAudio {
             p = try AVAudioPlayer(data: Self.silentWavData, fileTypeHint: AVFileType.wav.rawValue)
         }
         p.numberOfLoops = -1
-        p.volume = 0.02
+        // 必須設為 1.0，避免訊號再被衰減到 iOS -66 dBFS 靜音掛起門檻以下
+        p.volume = 1.0
         p.prepareToPlay()
         return p
     }
 
     private static let silentWavURL: URL? = {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("ninesun_keepalive_48k.wav")
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("ninesun_keepalive_20hz_3s.wav")
         if FileManager.default.fileExists(atPath: url.path) { return url }
         do {
             try silentWavData.write(to: url, options: .atomic)
@@ -247,10 +287,11 @@ final class SilentAudio {
         }
     }()
 
-    /// 2 秒 48000Hz（iPhone 原生硬體採樣率）16-bit 單聲道 WAV（18Hz 次聲波、振幅 160 / 32767，人耳與喇叭完全聽不到但維持非零音訊流）
+    /// 3 秒 48000Hz 16-bit 單聲道 WAV（20Hz 次聲波完整 60 週期無接縫爆音、峰值 720 / 32767 ≈ -36.2 dBFS）：
+    /// 高於 iOS mediaserverd 約 -66 dBFS 的靜音自動掛起偵測，但低於 iPhone 喇叭與人耳可聽門檻
     private static let silentWavData: Data = {
         let sampleRate: UInt32 = 48_000
-        let numSamples: UInt32 = sampleRate * 2
+        let numSamples: UInt32 = sampleRate * 3
         let dataSize: UInt32 = numSamples * 2
         let chunkSize: UInt32 = 36 + dataSize
         var d = Data(capacity: Int(44 + dataSize))
@@ -271,9 +312,9 @@ final class SilentAudio {
         appendLE(UInt16(16))       // BitsPerSample
         d.append(contentsOf: "data".utf8)
         appendLE(dataSize)
-        let twoPiF = 2.0 * Double.pi * 18.0 / Double(sampleRate)
+        let twoPiF = 2.0 * Double.pi * 20.0 / Double(sampleRate)
         for i in 0..<Int(numSamples) {
-            let sample = Int16((sin(twoPiF * Double(i)) * 160.0).rounded())
+            let sample = Int16((sin(twoPiF * Double(i)) * 720.0).rounded())
             appendLE(sample)
         }
         return d

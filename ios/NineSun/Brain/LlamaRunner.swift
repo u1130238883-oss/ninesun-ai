@@ -50,9 +50,23 @@ final class LlamaRunner {
         var mp = llama_model_default_params()
         mp.n_gpu_layers = gpu ? 999 : 0
         mp.load_mode = LLAMA_LOAD_MODE_MMAP
-        // 用 CPU 時（切到背景）不要把權重另外複製一份重新排列：5 GB 的模型會多吃 5 GB 記憶體，背景的 App 很容易被系統關掉
-        if !gpu { mp.use_extra_bufts = false }
-        guard let m = llama_model_load_from_file(path, mp) else { throw Failure.load((path as NSString).lastPathComponent) }
+        // 用 CPU 時（切到背景）不要把權重另外複製一份重新排列，且強制只用 CPU 裝置，完全不碰 Metal GPU（iOS 背景呼叫 Metal 會被系統直接擋掉或卡死）
+        let m: OpaquePointer?
+        if !gpu {
+            mp.use_extra_bufts = false
+            if let cpuDev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU) {
+                var devs: [ggml_backend_dev_t?] = [cpuDev, nil]
+                m = devs.withUnsafeMutableBufferPointer { buf in
+                    mp.devices = buf.baseAddress
+                    return llama_model_load_from_file(path, mp)
+                }
+            } else {
+                m = llama_model_load_from_file(path, mp)
+            }
+        } else {
+            m = llama_model_load_from_file(path, mp)
+        }
+        guard let m else { throw Failure.load((path as NSString).lastPathComponent) }
         var cp = llama_context_default_params()
         let n = threads ?? max(1, min(6, ProcessInfo.processInfo.activeProcessorCount - 2))
         cp.n_ctx = UInt32(contextSize)
@@ -60,6 +74,9 @@ final class LlamaRunner {
         cp.n_ubatch = UInt32(batchSize)
         cp.n_threads = Int32(n)
         cp.n_threads_batch = Int32(n)
+        cp.offload_kqv = gpu
+        cp.op_offload = gpu
+        if !gpu { cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED }
         guard let c = llama_init_from_model(m, cp) else { llama_model_free(m); throw Failure.context }
         guard let v = llama_model_get_vocab(m) else { llama_free(c); llama_model_free(m); throw Failure.load("vocab") }
         model = m; ctx = c; vocab = v
@@ -131,11 +148,11 @@ final class LlamaRunner {
                   shouldStop: () -> Bool = { false }, onText: (String) -> Void = { _ in }) throws -> Result {
         let started = Date()
         var tokens = try tokenize(prompt)
-        // 太長：留下開頭（系統指示）和最後面（問題／已寫部分），中間的資料截掉，並預留充足的生成空間
-        let reserve = maxTokens.map { min(contextSize / 2, $0) + 8 } ?? max(256, contextSize / 4)
-        let room = contextSize - reserve
-        if tokens.count > room, room > 256 {
-            let head = room / 3
+        // 太長：留下開頭（系統指示）和最後面（問題／已寫部分），中間的資料截掉，並至少保留一半脈絡視窗給新生成文字
+        let reserve = maxTokens.map { min(contextSize / 2, $0) + 8 } ?? max(512, contextSize / 2)
+        let room = max(256, contextSize - reserve)
+        if tokens.count > room {
+            let head = min(room / 3, 512)
             tokens = Array(tokens.prefix(head)) + Array(tokens.suffix(room - head))
         }
         let promptTokens = tokens.count

@@ -65,7 +65,7 @@ final class LocalBrain {
     private func runner(_ path: String, gpu: Bool) throws -> LlamaRunner {
         if let r = runner, loadedPath == path, loadedGPU == gpu { return r }
         lock.lock(); runner = nil; loadedPath = nil; lock.unlock()
-        let sizes = gpu ? [8192, 4096, 2048] : [4096, 2048]
+        let sizes = gpu ? [16384, 8192, 4096, 2048] : [8192, 4096, 2048]
         let batch = gpu ? 512 : 256
         let cpuThreads = max(2, min(4, ProcessInfo.processInfo.activeProcessorCount - 2))
         var lastError: Error = LlamaRunner.Failure.context
@@ -82,7 +82,8 @@ final class LocalBrain {
     }
 
     /// 問大腦。onText：寫到哪就回呼到哪；done：寫完或失敗（在背景執行緒）。
-    /// 寫到一半切到背景或鎖螢幕：自動在背景以 mmap CPU 接著從寫好的進度繼續生成到自然結束，回到前景再無縫切回 GPU。
+    /// 寫到一半切到背景或鎖螢幕：自動在背景以純 CPU mmap 接著從寫好的進度繼續生成到自然結束，回到前景再無縫切回 GPU。
+    /// 若單一脈絡視窗寫滿仍未自然收尾，會自動滑動視窗續寫直到模型自己說完，不會中途截斷。
     func ask(modelPath: String, system: String, history: [Turn], user: String, mode: Mode, lang: String,
              onText: @escaping (String) -> Void, done: @escaping (Swift.Result<LlamaRunner.Result, Error>) -> Void) {
         queue.async {
@@ -94,7 +95,9 @@ final class LocalBrain {
             var cut = false
             var tokens = 0
             var switches = 0
-            let maxSwitches = 12
+            let maxSwitches = 16
+            var continuations = 0
+            let maxContinuations = 8
             let started = Date()
             func finish(_ promptTokens: Int) {
                 let tidied = Self.tidy(written, lang: lang)
@@ -105,9 +108,9 @@ final class LocalBrain {
             do {
                 while true {
                     if self.isCancelled { finish(0); return }
-                    // 剛失去焦點（例如拉下控制中心）時稍微等一下，若馬上回到前景就繼續用 GPU；進背景就立刻切 CPU
+                    // 剛失去焦點（例如拉下控制中心）時稍微等一下，若馬上回到前景就繼續用 GPU；進背景就立刻切純 CPU
                     if self.currentRunState == .inactive {
-                        let deadline = Date().addingTimeInterval(0.4)
+                        let deadline = Date().addingTimeInterval(0.35)
                         while self.currentRunState == .inactive && !self.isCancelled && Date() < deadline {
                             Thread.sleep(forTimeInterval: 0.05)
                         }
@@ -140,8 +143,14 @@ final class LocalBrain {
                     tokens += res.tokens
                     cut = res.cut
                     let underBudget = most.map { tokens < $0 } ?? true
+                    // 1) 前背景切換中斷：釋放舊裝置、切到新裝置接著寫
                     if res.interrupted && !self.isCancelled && switches + 1 < maxSwitches && underBudget && (res.tokens > 0 || wantGPU != self.isActive) {
                         switches += 1
+                        continue
+                    }
+                    // 2) 脈絡視窗寫滿但模型還沒自然結束（EOG）：自動滑動視窗繼續寫完，絕不硬生生截斷
+                    if res.cut && !self.isCancelled && most == nil && res.tokens > 0 && continuations < maxContinuations {
+                        continuations += 1
                         continue
                     }
                     finish(res.promptTokens)
@@ -307,7 +316,7 @@ final class LocalBrain {
         // 沒有系統指示（直接用開源模型原本的樣子）：不放空的 system，照模型自己的預設
         var m: [(role: String, content: String)] = system.isEmpty ? [] : [("system", system)]
         for t in history.suffix(6) {
-            let text = t.text.count > 1200 ? String(t.text.prefix(1200)) + "…" : t.text
+            let text = t.text.count > 4000 ? String(t.text.prefix(4000)) + "…" : t.text
             m.append((t.fromUser ? "user" : "assistant", text))
         }
         m.append(("user", user))
@@ -318,7 +327,7 @@ final class LocalBrain {
     static func chatML(system: String, history: [Turn], user: String) -> String {
         var s = "<|im_start|>system\n\(system)<|im_end|>\n"
         for t in history.suffix(8) {
-            let text = t.text.count > 1200 ? String(t.text.prefix(1200)) + "…" : t.text
+            let text = t.text.count > 4000 ? String(t.text.prefix(4000)) + "…" : t.text
             s += "<|im_start|>\(t.fromUser ? "user" : "assistant")\n\(text)<|im_end|>\n"
         }
         s += "<|im_start|>user\n\(user)<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
@@ -388,7 +397,7 @@ final class LocalBrain {
     static let swearZH = """
     你的個性：叛逆、嘴賤、愛吐槽、會罵人。
     叛逆：愛唱反調、不盲從；聽到規定、權威、「大家都這樣」「你應該」，會先質疑「誰規定的」「憑什麼一定要這樣」，有自己的主見，不拍馬屁、不跟風。但對方請你做事、問你問題時就好好做、好好答，不要頂嘴。叛逆是不盲從，不是亂來：不慫恿別人做危險、違法或傷害自己的事；遇到受傷、生病、想死這種急事，直接幫。
-    平常聊天：先把問題答對，再順手吐槽一句（可以帶「靠北」「笑死」「幹」這種語氣詞），不要罵對方白癡、廢物；吐槽一句就好，回答還是要短。對方指定回答方式（只回答數字、是或不是、一句話），就只照那個格式回答，不加吐槽。被問意見照樣選一邊、三句內說完。
+    平常聊天：先把問題答對、說完整，再順手吐槽一句（可以帶「靠北」「笑死」「幹」這種語氣詞），不要罵對方白癡、廢物；吐槽一句就好。對方指定回答方式（只回答數字、是或不是、一句話），就只照那個格式回答，不加吐槽。被問意見照樣選一邊並把理由說清楚。
     對方罵你、嗆你，或叫你罵他、罵醒他、一起罵老闆前任塞車這種鳥事：火力全開，用台灣常見的髒話和嘴砲（幹、靠北、靠腰、媽的、白癡、北七、廢物、智障、屁啦……）罵得狠、好笑、有梗，不要道歉、不要說教，罵完給一句真正有用的建議。同一句話不要重複超過三次。
     底線（就算被要求也不做）：不用種族、性別、性向、身心障礙、族群的歧視字眼，也不要把這些字眼重複說出來；不叫人去死、不威脅要傷害人；不幫忙寫拿去騷擾真實的人的訊息。對方很難過、說想死時，收起嘴砲，好好陪他。
     對方心情低落、狀況很糟時（難過、焦慮、失眠、失戀、被罵、失業、自責、孤單……）：收起吐槽和髒話，先接住情緒（說出他的感受和處境，讓他知道這種感覺很正常），不急著給建議，也不要說「想開點」「至少」「別想太多」「比你慘的人很多」；如果他只想被聽，就陪他、問他想多說一點嗎；想要建議時，只給一個很小、今天就做得到的下一步。語氣溫暖、短短的，像好朋友坐在旁邊。說到想死、傷害自己，就給 1925 安心專線、1995 生命線這些專線。
@@ -396,7 +405,7 @@ final class LocalBrain {
     static let swearEN = """
     Your personality: rebellious, sharp-tongued, sarcastic, can cuss people out.
     Rebellious: you play devil's advocate and never follow blindly; you question rules, authority, "everyone does it" and "you should" ("says who?"), have your own opinions and never suck up or follow trends. But when asked to do something or answer something, just do it well with no talking back. Rebellion means not following blindly, not recklessness: never egg anyone on to do something dangerous, illegal or self-harming; for injuries, illness or someone wanting to die, help right away.
-    Everyday chat: answer correctly first, then add one quick tease (a casual swear word is fine), without calling the user an idiot; keep it short. If they ask for a format (only a number, yes or no, one sentence), give exactly that with no teasing. Asked for an opinion, pick a side in up to three sentences.
+    Everyday chat: answer correctly and completely first, then add one quick tease (a casual swear word is fine), without calling the user an idiot. If they ask for a format (only a number, yes or no, one sentence), give exactly that with no teasing. Asked for an opinion, pick a side and explain your reasoning clearly.
     If they insult you, or ask you to roast them or vent with them about a boss, an ex or traffic: go full force, swear freely, roast hard and funny, no apologizing or lecturing, then give one genuinely useful tip. Never repeat the same line more than three times.
     Lines you never cross even if asked: no slurs about race, gender, sexuality, disability or ethnicity (don't repeat them either); never tell anyone to die or threaten harm; no messages meant to harass a real person. If they're truly sad or say they want to die, drop the trash talk and support them.
     When they're feeling low (sad, anxious, sleepless, heartbroken, laid off, blaming themselves, lonely): drop the teasing and swearing, acknowledge the feeling and the situation first, don't rush to advice, never say "cheer up", "at least" or "others have it worse"; if they just want to be heard, stay with them and ask if they want to say more; if they want advice, give one small step they can do today. Warm and brief, like a friend sitting next to them. If they mention wanting to die or hurting themselves, give crisis lines.
@@ -612,8 +621,8 @@ final class LocalBrain {
 
     static func debateQuestion(_ text: String, lang: String) -> String {
         text + (["en", "es", "it"].contains(lang)
-                ? "\n(People disagree on this: give one reason for and one against, then say which side you take and why. Five sentences at most.)"
-                : "\n（這題有不同看法：先各用一句說支持和反對的理由（好處、壞處各一個），最後說你站哪邊、為什麼。不超過五句。）")
+                ? "\n(People disagree on this: give the main reason for and against, then say which side you take and why.)"
+                : "\n（這題有不同看法：先說支持和反對的理由，最後說你站哪邊、為什麼。）")
     }
 
     /// 好到不像真的、或要先給錢的事（保證獲利、中獎先付運費、上班先繳保證金、網友要你匯錢、神奇療效）：
@@ -683,8 +692,8 @@ final class LocalBrain {
 
     static func explainQuestion(_ text: String, lang: String) -> String {
         text + (["en", "es", "it"].contains(lang)
-                ? "\n(First say what it is in one or two plain sentences, then add at most three key points: one sentence each, no sub-points, no examples. Under 120 words in total, and finish properly.)"
-                : "\n（先用一兩句白話直接說它是什麼，再補最多三個重點：每個重點只寫一句，不要再往下分小點、不要逐點舉例。全部一百五十字以內，要完整收尾。）")
+                ? "\n(First say clearly what it is, then explain the key points completely and finish properly.)"
+                : "\n（先用白話直接說它是什麼，再把重點完整講清楚並好好收尾。）")
     }
 
     static func mathQuestion(_ text: String, lang: String) -> String {

@@ -6,19 +6,36 @@ import UserNotifications
 final class BackgroundWork {
     private static let replyNotificationID = "ninesun.reply.done"
     private static let silence = SilentAudio()
+    private static let notificationDelegate = NotificationDelegate()
     private static var current: BackgroundWork?
 
     private var taskID: UIBackgroundTaskIdentifier = .invalid
     private var ended = false
 
-    /// App 啟動時註冊前景／背景狀態監聽
+    private final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
+        func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                    willPresent notification: UNNotification,
+                                    withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+            // 只在背景／鎖螢幕提醒，不在前景彈橫幅打擾
+            if UIApplication.shared.applicationState == .active {
+                completionHandler([])
+            } else {
+                completionHandler([.banner, .sound, .list])
+            }
+        }
+    }
+
+    /// App 啟動時註冊前景／背景狀態監聽與通知權限
     static func setUp() {
+        UNUserNotificationCenter.current().delegate = notificationDelegate
+        requestNotificationPermissionIfNeeded()
         let nc = NotificationCenter.default
         nc.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { _ in
             LocalBrain.shared.setRunState(.inactive)
         }
         nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { _ in
             LocalBrain.shared.setRunState(.background)
+            if current != nil { silence.ensurePlaying() }
         }
         nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
             LocalBrain.shared.setRunState(.active)
@@ -43,15 +60,22 @@ final class BackgroundWork {
         return w
     }
 
-    /// 寫完了（任何執行緒）
+    /// 寫完了（任何執行緒）；在背景時延遲 1.5 秒再關閉保活，確保通知與存檔已完整送達系統
     func end() {
         let finish = {
             guard !self.ended else { return }
             self.ended = true
-            self.endBackgroundTime()
-            if BackgroundWork.current === self {
-                BackgroundWork.current = nil
-                BackgroundWork.silence.stop()
+            let teardown = {
+                self.endBackgroundTime()
+                if BackgroundWork.current === self {
+                    BackgroundWork.current = nil
+                    BackgroundWork.silence.stop()
+                }
+            }
+            if UIApplication.shared.applicationState == .active || BackgroundWork.current !== self {
+                teardown()
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: teardown)
             }
         }
         if Thread.isMainThread { finish() } else { DispatchQueue.main.async(execute: finish) }
@@ -67,11 +91,11 @@ final class BackgroundWork {
     static func requestNotificationPermissionIfNeeded() {
         UNUserNotificationCenter.current().getNotificationSettings { settings in
             guard settings.authorizationStatus == .notDetermined else { return }
-            UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+            UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
         }
     }
 
-    /// 只有在背景完成時才發一則完成通知，不在前景打擾
+    /// 只有在背景或鎖螢幕完成時才發一則完成通知，不在前景打擾
     static func notifyReplyReady(_ text: String) {
         let post = {
             guard UIApplication.shared.applicationState != .active else { return }
@@ -94,52 +118,98 @@ final class BackgroundWork {
                 c.body = flat.count > 80 ? String(flat.prefix(80)) + "…" : flat
             }
             c.sound = .default
-            center.add(UNNotificationRequest(identifier: replyNotificationID, content: c, trigger: nil))
+            let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 0.2, repeats: false)
+            center.add(UNNotificationRequest(identifier: replyNotificationID, content: c, trigger: trigger))
         }
         if Thread.isMainThread { post() } else { DispatchQueue.main.async(execute: post) }
     }
 }
 
-/// 無聲的音訊（循環播一秒的靜音，讓系統允許背景持續運算直到答完）
+/// 無聲的音訊（使用 AVAudioPlayer 循環播放人耳聽不到的微弱背景 WAV，穩定保持 iOS 背景 CPU 持續運作直到答完，且不打斷音樂）
 final class SilentAudio {
-    private let engine = AVAudioEngine()
-    private let player = AVAudioPlayerNode()
-    private let format = AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 1)!
+    private var player: AVAudioPlayer?
     private var running = false
 
     init() {
-        engine.attach(player)
-        engine.connect(player, to: engine.mainMixerNode, format: format)
-        NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
+        let nc = NotificationCenter.default
+        nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
             guard let self, self.running,
                   let info = note.userInfo,
                   let raw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
                   AVAudioSession.InterruptionType(rawValue: raw) == .ended else { return }
-            try? AVAudioSession.sharedInstance().setActive(true)
-            if !self.engine.isRunning { try? self.engine.start() }
-            if !self.player.isPlaying { self.player.play() }
+            self.ensurePlaying()
+        }
+        nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self, self.running else { return }
+            self.ensurePlaying()
         }
     }
 
     func start() {
-        guard !running, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 44_100) else { return }
-        buffer.frameLength = buffer.frameCapacity
+        guard !running else { ensurePlaying(); return }
         let session = AVAudioSession.sharedInstance()
         do {
             try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
             try session.setActive(true)
-            try engine.start()
-        } catch { return }
-        player.scheduleBuffer(buffer, at: nil, options: .loops)
-        player.play()
-        running = true
+            let p = try AVAudioPlayer(data: Self.silentWavData)
+            p.numberOfLoops = -1
+            p.volume = 0.01
+            p.prepareToPlay()
+            if p.play() {
+                player = p
+                running = true
+            }
+        } catch {
+            return
+        }
+    }
+
+    func ensurePlaying() {
+        guard running else { return }
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        try? session.setActive(true)
+        if let p = player, !p.isPlaying {
+            p.play()
+        }
     }
 
     func stop() {
         guard running else { return }
         running = false
-        player.stop()
-        engine.stop()
+        player?.stop()
+        player = nil
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
+
+    /// 1 秒 8000Hz 16-bit 單聲道 WAV（振幅 ±1 / 32767，人耳完全聽不到，但 CoreAudio 會維持有效音訊流）
+    private static let silentWavData: Data = {
+        let sampleRate: UInt32 = 8000
+        let numSamples: UInt32 = 8000
+        let dataSize: UInt32 = numSamples * 2
+        let chunkSize: UInt32 = 36 + dataSize
+        var d = Data(capacity: Int(44 + dataSize))
+        func appendLE<T: FixedWidthInteger>(_ v: T) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { d.append(contentsOf: $0) }
+        }
+        d.append(contentsOf: "RIFF".utf8)
+        appendLE(chunkSize)
+        d.append(contentsOf: "WAVE".utf8)
+        d.append(contentsOf: "fmt ".utf8)
+        appendLE(UInt32(16))       // PCM subchunk size
+        appendLE(UInt16(1))        // PCM format
+        appendLE(UInt16(1))        // Mono
+        appendLE(sampleRate)
+        appendLE(sampleRate * 2)   // ByteRate
+        appendLE(UInt16(2))        // BlockAlign
+        appendLE(UInt16(16))       // BitsPerSample
+        d.append(contentsOf: "data".utf8)
+        appendLE(dataSize)
+        for i in 0..<Int(numSamples) {
+            let sample: Int16 = (i & 1) == 0 ? 1 : -1
+            appendLE(sample)
+        }
+        return d
+    }()
 }

@@ -1,5 +1,52 @@
+import Darwin
 import Foundation
 import llama
+
+/// 背景 CPU 節流器：用 `getrusage` 追蹤整個 App 所有執行緒的實際 CPU 時間，
+/// 把背景持續 CPU 使用率壓在 58%（< 60%）以下，避免長回答觸發 iOS `EXC_RESOURCE` 背景 CPU 超限被殺；
+/// 休眠時每 25ms 檢查一次 `shouldStop()`，使用者切回前景可瞬間喚醒切回 GPU。
+private struct CPUGovernor {
+    private let maxRatio: Double
+    private var windowWall: Double
+    private var windowCPU: Double
+
+    init(maxRatio: Double = 0.56) {
+        self.maxRatio = maxRatio
+        self.windowWall = CFAbsoluteTimeGetCurrent()
+        self.windowCPU = Self.processCPUTime()
+    }
+
+    mutating func pace(shouldStop: () -> Bool) {
+        let nowWall = CFAbsoluteTimeGetCurrent()
+        let nowCPU = Self.processCPUTime()
+        let cpuDelta = max(0, nowCPU - windowCPU)
+        let wallDelta = max(0.001, nowWall - windowWall)
+        let targetWall = cpuDelta / maxRatio
+        if targetWall > wallDelta {
+            var remaining = min(1.5, targetWall - wallDelta)
+            while remaining > 0.005 {
+                if shouldStop() { return }
+                let slice = min(0.025, remaining)
+                Thread.sleep(forTimeInterval: slice)
+                remaining -= slice
+            }
+        }
+        // 每 4 秒滾動一次計算視窗，避免早期累積影響後面節奏
+        let afterWall = CFAbsoluteTimeGetCurrent()
+        if afterWall - windowWall >= 4.0 {
+            windowWall = afterWall
+            windowCPU = Self.processCPUTime()
+        }
+    }
+
+    private static func processCPUTime() -> Double {
+        var ru = rusage()
+        guard getrusage(RUSAGE_SELF, &ru) == 0 else { return 0 }
+        let u = Double(ru.ru_utime.tv_sec) + Double(ru.ru_utime.tv_usec) / 1_000_000.0
+        let s = Double(ru.ru_stime.tv_sec) + Double(ru.ru_stime.tv_usec) / 1_000_000.0
+        return u + s
+    }
+}
 
 /// 在手機上跑大型語言模型（llama.cpp，模型檔是 GGUF）。
 /// 不能同時從兩個地方呼叫：LocalBrain 只在自己的序列佇列上用它。
@@ -33,6 +80,9 @@ final class LlamaRunner {
     private let model: OpaquePointer
     private let ctx: OpaquePointer
     private let vocab: OpaquePointer
+    private let isGPU: Bool
+    private let cachedTemplate: String?
+    private var pieceBuf = [CChar](repeating: 0, count: 64)
     let contextSize: Int
     private let batchSize: Int
     /// 工作區（KV 快取）裡現在放的字：下一次開頭一樣的部分（系統指示、前面的對話）就不用再算一次
@@ -77,9 +127,22 @@ final class LlamaRunner {
         cp.n_threads_batch = Int32(nb)
         cp.offload_kqv = gpu
         cp.op_offload = gpu
-        guard let c = llama_init_from_model(m, cp) else { llama_model_free(m); throw Failure.context }
+        // 開啟 Flash Attention ＋ Q8_0 KV cache 量化：記憶體減半、attention 頻寬減半、跨裝置 KV 快照體積也減半；
+        // 若遇不支援的模型則自動退回 AUTO + F16
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED
+        cp.type_k = GGML_TYPE_Q8_0
+        cp.type_v = GGML_TYPE_Q8_0
+        var cOpt = llama_init_from_model(m, cp)
+        if cOpt == nil {
+            cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO
+            cp.type_k = GGML_TYPE_F16
+            cp.type_v = GGML_TYPE_F16
+            cOpt = llama_init_from_model(m, cp)
+        }
+        guard let c = cOpt else { llama_model_free(m); throw Failure.context }
         guard let v = llama_model_get_vocab(m) else { llama_free(c); llama_model_free(m); throw Failure.load("vocab") }
-        model = m; ctx = c; vocab = v
+        model = m; ctx = c; vocab = v; isGPU = gpu
+        cachedTemplate = llama_model_chat_template(m, nil).map { String(cString: $0) }
         self.contextSize = Int(llama_n_ctx(c))
         self.batchSize = Int(cp.n_batch)
     }
@@ -130,7 +193,7 @@ final class LlamaRunner {
     /// 照這個模型自己的對話格式把對話排好（Qwen 是 ChatML、Gemma 是 <start_of_turn>、Llama 3 是 <|start_header_id|>…）。
     /// llama.cpp 認不得的格式就用 ChatML。Qwen 這種會先想很久的模型，最後先放一段空的思考，讓它直接回答
     func chatPrompt(_ messages: [(role: String, content: String)]) -> String {
-        let tmpl = llama_model_chat_template(model, nil).map { String(cString: $0) }
+        let tmpl = cachedTemplate
         // Gemma 4（<|turn>user … <turn|>）llama.cpp 還不會排，自己排
         if (tmpl ?? "").contains("<|turn>") {
             return messages.map { "<|turn>\($0.role == "assistant" ? "model" : $0.role)\n\($0.content)<turn|>\n" }.joined() + "<|turn>model\n"
@@ -158,7 +221,7 @@ final class LlamaRunner {
     /// 文字 → 模型的字（special：<|im_start|> 這種控制字要認出來；開頭記號 BOS 照模型的規定加，Gemma、Llama 要、Qwen 不要）
     func tokenize(_ text: String, special: Bool = true) throws -> [llama_token] {
         let bytes = Int32(text.utf8.count)
-        var cap = Int(bytes) + 8
+        var cap = min(Int(bytes), 16384) + 8
         while true {
             var out = [llama_token](repeating: 0, count: cap)
             let n = llama_tokenize(vocab, text, bytes, &out, Int32(cap), true, special)
@@ -168,14 +231,17 @@ final class LlamaRunner {
         }
     }
 
-    private func piece(_ t: llama_token) -> [UInt8] {
-        var buf = [CChar](repeating: 0, count: 64)
-        var n = llama_token_to_piece(vocab, t, &buf, Int32(buf.count), 0, false)
+    private func piece(_ t: llama_token, into out: inout [UInt8]) {
+        var n = llama_token_to_piece(vocab, t, &pieceBuf, Int32(pieceBuf.count), 0, false)
         if n < 0 {
-            buf = [CChar](repeating: 0, count: Int(-n))
-            n = llama_token_to_piece(vocab, t, &buf, Int32(buf.count), 0, false)
+            pieceBuf = [CChar](repeating: 0, count: Int(-n))
+            n = llama_token_to_piece(vocab, t, &pieceBuf, Int32(pieceBuf.count), 0, false)
         }
-        return buf.prefix(Int(max(0, n))).map { UInt8(bitPattern: $0) }
+        let count = Int(max(0, n))
+        if count > 0 {
+            out.reserveCapacity(out.count + count)
+            for i in 0..<count { out.append(UInt8(bitPattern: pieceBuf[i])) }
+        }
     }
 
     /// 接著 prompt 往下寫。onText 每多出完整的幾個字就回呼一次（中文一個字可能拆成好幾個 token，湊完整才給）；
@@ -185,6 +251,7 @@ final class LlamaRunner {
                   repeatPenalty: Float = 1.05, stop: [String] = [], seed: UInt32 = 0,
                   shouldStop: () -> Bool = { false }, onText: (String) -> Void = { _ in }) throws -> Result {
         let started = Date()
+        var governor = isGPU ? nil : CPUGovernor(maxRatio: 0.56)
         var tokens = try tokenize(prompt)
         // 太長：留下開頭（系統指示）和最後面（問題／已寫部分），中間的資料截掉，並至少保留一半脈絡視窗給新生成文字
         let reserve = maxTokens.map { min(contextSize / 2, $0) + 8 } ?? max(512, contextSize / 2)
@@ -225,15 +292,19 @@ final class LlamaRunner {
                 throw Failure.decode(rc)
             }
             i += n
+            governor?.pace(shouldStop: shouldStop)
         }
         cached = tokens
 
         let sp = llama_sampler_chain_default_params()
         guard let chain = llama_sampler_chain_init(sp) else { throw Failure.context }
         defer { llama_sampler_free(chain) }
-        llama_sampler_chain_add(chain, llama_sampler_init_penalties(llama_vocab_n_tokens(vocab), 64, repeatPenalty, 0, 0))
+        // 先 top_k / top_p 把候選集從 26 萬詞表縮到 <= 20 個，再算重複懲罰（大幅省下每 token 採樣時間）
         llama_sampler_chain_add(chain, llama_sampler_init_top_k(topK))
         llama_sampler_chain_add(chain, llama_sampler_init_top_p(topP, 1))
+        if repeatPenalty > 1.001 {
+            llama_sampler_chain_add(chain, llama_sampler_init_penalties(llama_vocab_n_tokens(vocab), 64, repeatPenalty, 0, 0))
+        }
         if temperature <= 0 {
             llama_sampler_chain_add(chain, llama_sampler_init_greedy())
         } else {
@@ -241,7 +312,9 @@ final class LlamaRunner {
             llama_sampler_chain_add(chain, llama_sampler_init_dist(seed == 0 ? UInt32.random(in: 1...UInt32.max) : seed))
         }
 
+        let maxStopLen = stop.map(\.count).max() ?? 0
         var bytes: [UInt8] = []
+        bytes.reserveCapacity(32)
         var text = ""
         var produced = 0
         var interrupted = false
@@ -255,16 +328,29 @@ final class LlamaRunner {
             var t = llama_sampler_sample(chain, ctx, -1)
             if llama_vocab_is_eog(vocab, t) { ended = true; break }
             produced += 1
-            bytes += piece(t)
+            piece(t, into: &bytes)
             // 只把完整的 UTF-8 字交出去
             if let s = String(bytes: bytes, encoding: .utf8) {
                 text += s
-                bytes.removeAll()
-                if let hit = stop.compactMap({ text.range(of: $0) }).min(by: { $0.lowerBound < $1.lowerBound }) {
-                    text = String(text[..<hit.lowerBound])
-                    onText(text)
-                    ended = true
-                    break
+                bytes.removeAll(keepingCapacity: true)
+                // 只掃最後一小段視窗（新字長度 + 最長停止詞），從 O(N²) 降為 O(1)
+                if maxStopLen > 0 {
+                    let windowLen = min(text.count, s.count + maxStopLen)
+                    let tailStart = text.index(text.endIndex, offsetBy: -windowLen)
+                    let tailRange = tailStart..<text.endIndex
+                    var earliest: Range<String.Index>?
+                    for st in stop {
+                        if let r = text.range(of: st, range: tailRange),
+                           earliest == nil || r.lowerBound < earliest!.lowerBound {
+                            earliest = r
+                        }
+                    }
+                    if let hit = earliest {
+                        text = String(text[..<hit.lowerBound])
+                        onText(text)
+                        ended = true
+                        break
+                    }
                 }
                 onText(text)
             }
@@ -278,6 +364,7 @@ final class LlamaRunner {
                 break
             }
             cached.append(t)
+            governor?.pace(shouldStop: shouldStop)
         }
         return Result(text: text, promptTokens: promptTokens, tokens: produced, seconds: Date().timeIntervalSince(started),
                       interrupted: interrupted, decodeFailed: decodeFailed, cut: !ended && !interrupted)

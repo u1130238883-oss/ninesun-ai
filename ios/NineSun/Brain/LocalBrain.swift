@@ -115,6 +115,7 @@ final class LocalBrain {
             var continuations = 0
             let maxContinuations = 8
             var forceCPUOnce = false
+            var lastUIEmit = 0.0
             let started = Date()
             func finish(_ promptTokens: Int) {
                 let tidied = Self.tidy(written, lang: lang)
@@ -135,6 +136,11 @@ final class LocalBrain {
                     }
                     var wantGPU = self.isActive && !forceCPUOnce
                     forceCPUOnce = false
+                    // 切回前景時立刻把背景期間累積寫好的字刷新到畫面一次
+                    if wantGPU && !written.isEmpty {
+                        onText(Self.tidy(written, lang: lang))
+                        lastUIEmit = CFAbsoluteTimeGetCurrent()
+                    }
                     let res: LlamaRunner.Result
                     do {
                         var r = try self.runner(modelPath, gpu: wantGPU)
@@ -148,7 +154,14 @@ final class LocalBrain {
                         res = try r.generate(prompt: r.chatPrompt(messages) + sofar, maxTokens: remaining, grace: grace, temperature: temp,
                                              stop: Self.stops,
                                              shouldStop: { self.isCancelled || (canSwitch && (wantGPU ? !self.isActive : self.isActive)) },
-                                             onText: { onText(Self.tidy(sofar + $0, lang: lang)) })
+                                             onText: { partial in
+                                                 // 背景完全不做 tidy 與 UI 更新，省下大量 CPU；前景節流每 60ms 更新一次
+                                                 guard self.isActive else { return }
+                                                 let now = CFAbsoluteTimeGetCurrent()
+                                                 guard now - lastUIEmit >= 0.06 else { return }
+                                                 lastUIEmit = now
+                                                 onText(Self.tidy(sofar + partial, lang: lang))
+                                             })
                     } catch {
                         self.lock.lock(); self.runner = nil; self.loadedPath = nil; self.lock.unlock()
                         // GPU 在即將進背景時可能早於 willResignActive 被 iOS 撤銷：強制改用 CPU 接手續寫，絕不中途失敗
@@ -338,11 +351,11 @@ final class LocalBrain {
     static let stops = ["<|im_end|>", "<|im_start|>", "<end_of_turn>", "<start_of_turn>", "<|eot_id|>", "<|start_header_id|>", "<turn|>", "<|turn>",
                               "<|end|>", "<|user|>", "<|endoftext|>", "[INST]"]
 
-    /// 系統指示＋前面的對話＋這次的話（每則保留充足長度）
+    /// 系統指示＋前面的對話＋這次的話（每則保留充足長度；保留 12 則讓多輪對話命中 KV cache 前綴複用）
     static func messages(system: String, history: [Turn], user: String) -> [(role: String, content: String)] {
         // 沒有系統指示（直接用開源模型原本的樣子）：不放空的 system，照模型自己的預設
         var m: [(role: String, content: String)] = system.isEmpty ? [] : [("system", system)]
-        for t in history.suffix(6) {
+        for t in history.suffix(12) {
             let text = t.text.count > 4000 ? String(t.text.prefix(4000)) + "…" : t.text
             m.append((t.fromUser ? "user" : "assistant", text))
         }
@@ -353,7 +366,7 @@ final class LocalBrain {
     /// Qwen 的對話格式（ChatML）。最後先放一段空的思考，讓它直接回答，不花時間長篇思考
     static func chatML(system: String, history: [Turn], user: String) -> String {
         var s = "<|im_start|>system\n\(system)<|im_end|>\n"
-        for t in history.suffix(8) {
+        for t in history.suffix(12) {
             let text = t.text.count > 4000 ? String(t.text.prefix(4000)) + "…" : t.text
             s += "<|im_start|>\(t.fromUser ? "user" : "assistant")\n\(text)<|im_end|>\n"
         }
@@ -361,11 +374,11 @@ final class LocalBrain {
         return s
     }
 
-    /// NineSun 的個性和說話方式。persona：照使用者的九型調整的補充；now：今天的日期時間（模型自己不知道）
+    /// NineSun 的個性和說話方式。persona：照使用者的九型調整的補充；now：今天的日期（不放每分鐘變動的時分，避免每分鐘破壞 KV cache 前綴複用）
     static func system(lang: String, persona: String = "", now: Date = Date(), swear: Bool = true, low: Bool = false) -> String {
         let f = DateFormatter()
         f.locale = Locale(identifier: "zh_Hant_TW")
-        f.dateFormat = "yyyy年M月d日 EEEE HH:mm"
+        f.dateFormat = "yyyy年M月d日 EEEE"
         let when = f.string(from: now)
         switch lang {
         case "en", "es", "it":
@@ -512,7 +525,9 @@ final class LocalBrain {
     static func tidy(_ raw: String, lang: String) -> String {
         var s = raw
         if let r = s.range(of: "</think>") { s = String(s[r.upperBound...]) } else if s.contains("<think>") { return "" }
-        s = s.replacingOccurrences(of: #"(?s)<\|channel>.*?<channel\|>"#, with: "", options: .regularExpression)   // Gemma 4 的思考
+        if s.contains("<|channel>") {
+            s = s.replacingOccurrences(of: #"(?s)<\|channel>.*?<channel\|>"#, with: "", options: .regularExpression)   // Gemma 4 的思考
+        }
         // 直接用開源模型：只拿掉思考過程，其他原樣（不轉繁體、不改格式）
         if lang == "raw" {
             if s.contains("<|channel>") { return "" }

@@ -106,7 +106,7 @@ final class ChatViewModel: ObservableObject {
     private var lastStreamUpdate = Date.distantPast
     private var streamGeneration = 0
 
-    /// 節流串流文字更新（最高約每秒 15 次），避免每個 token 都逼 SwiftUI 重算整個聊天畫面造成輸入後卡頓
+    /// 節流串流文字更新（最高約每秒 15 次；背景完全不更新 UI），避免每個 token 都逼 SwiftUI 重算整個聊天畫面造成卡頓
     private func streamUpdate(_ text: String, generation: Int) {
         guard !text.isEmpty else { return }
         streamLock.lock()
@@ -125,7 +125,8 @@ final class ChatViewModel: ObservableObject {
             self.lastStreamUpdate = Date()
             let curGen = self.streamGeneration
             self.streamLock.unlock()
-            guard curGen == generation, self.thinking, let latest, !latest.isEmpty else { return }
+            guard UIApplication.shared.applicationState == .active,
+                  curGen == generation, self.thinking, let latest, !latest.isEmpty else { return }
             self.streaming = latest
         }
         if delay <= 0.001 {
@@ -187,6 +188,8 @@ final class ChatViewModel: ObservableObject {
     func boot() {
         guard engine == nil else { return }
         let started = Date()
+        // 同步預載本地大腦（不卡開機畫面，提早約 1.5 秒就緒）
+        if let brain = brainPath { LocalBrain.shared.preload(modelPath: brain) }
         queue.async {
             do {
                 let model = try EchoModel(bundle: .main)
@@ -211,7 +214,8 @@ final class ChatViewModel: ObservableObject {
                     engine.evolution = e
                 }
                 let c = model.config
-                let wait = max(0, 1.4 - Date().timeIntervalSince(started))
+                // 減少開機畫面人為等待約 1.1 秒（原本固定等 1.4 秒，改為 0.3 秒）
+                let wait = max(0, 0.3 - Date().timeIntervalSince(started))
                 DispatchQueue.main.asyncAfter(deadline: .now() + wait) {
                     self.engine = engine
                     self.knowledgeBases = engine.knowledge
@@ -494,7 +498,7 @@ final class ChatViewModel: ObservableObject {
         let model = ModelStore.shared.readyModel?.name ?? "開源模型"
         let gen = nextStreamGeneration()
         streaming = LocalBrain.shared.isLoaded ? "🧠 \(model)…" : "🧠 \(model) 讀取中…（第一次要幾秒）"
-        let past = turns.dropLast().suffix(6).filter { !$0.text.isEmpty }.map { LocalBrain.Turn(fromUser: $0.role == .user, text: $0.text) }
+        let past = turns.dropLast().suffix(12).filter { !$0.text.isEmpty }.map { LocalBrain.Turn(fromUser: $0.role == .user, text: $0.text) }
         let work = BackgroundWork.start()
         LocalBrain.shared.ask(modelPath: brain, system: "", history: Array(past), user: text, mode: .chat, lang: "raw",
                               onText: { [weak self] t in self?.streamUpdate(t, generation: gen) },
@@ -571,7 +575,7 @@ final class ChatViewModel: ObservableObject {
         let gen = nextStreamGeneration()
         thinking = true
         streaming = LocalBrain.shared.isLoaded ? "🧠 想一想…" : "🧠 NineSun 的大腦醒來中…（第一次要幾秒）"
-        let past = turns.dropLast().suffix(6).filter { !$0.text.isEmpty }.map { LocalBrain.Turn(fromUser: $0.role == .user, text: $0.text) }
+        let past = turns.dropLast().suffix(12).filter { !$0.text.isEmpty }.map { LocalBrain.Turn(fromUser: $0.role == .user, text: $0.text) }
         // 對方心情低落：不用嘴砲的個性，溫柔地安慰
         let prevUser = turns.dropLast().last(where: { $0.role == .user })?.text
         let low = BrainRoute.feelingLow(question, previous: prevUser)

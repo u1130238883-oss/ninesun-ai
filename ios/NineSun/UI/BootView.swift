@@ -3,15 +3,13 @@ import UIKit
 
 /// 開機畫面：CRT 開機 + AMY 故障字 + 完整跑到 100% 的儀式感載入條，並與引擎初始化同步。
 struct BootView: View {
+    @EnvironmentObject var vm: ChatViewModel
     var error: String? = nil
-    var engineReady: Bool = false
-    var onComplete: () -> Void = {}
 
     @State private var progress: CGFloat = 0
     @State private var lines: [String] = []
     @State private var sequenceDone = false
     @State private var locked = false
-    @State private var entered = false
     @State private var avatarScale: CGFloat = 0.84
 
     private let script = [
@@ -91,33 +89,36 @@ struct BootView: View {
             }
             .ignoresSafeArea(edges: .horizontal)
         }
-        .onAppear {
+        .task {
+            guard error == nil else { return }
             withAnimation(.spring(response: 0.45, dampingFraction: 0.72)) {
                 avatarScale = 1.0
             }
-            // 前 6 行依序亮起並推到 92%，最後一行等引擎也準備好再推滿 100% 鎖定訊號
+            // 前 6 行依序亮起並推到 92%，最後一行確認引擎已就緒後推滿 100% 並進聊天室
             let bodySteps = script.count - 1
             for i in 0..<bodySteps {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.13 * Double(i)) {
-                    guard error == nil else { return }
-                    withAnimation(.easeOut(duration: 0.14)) {
-                        lines.append(script[i])
-                        progress = 0.92 * CGFloat(i + 1) / CGFloat(bodySteps)
-                    }
+                if i > 0 { try? await Task.sleep(nanoseconds: 130_000_000) }
+                if Task.isCancelled || error != nil { return }
+                withAnimation(.easeOut(duration: 0.14)) {
+                    lines.append(script[i])
+                    progress = 0.92 * CGFloat(i + 1) / CGFloat(bodySteps)
                 }
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.13 * Double(bodySteps) + 0.08) {
-                sequenceDone = true
-                finishIfReady()
-            }
+            try? await Task.sleep(nanoseconds: 90_000_000)
+            if Task.isCancelled || error != nil { return }
+            sequenceDone = true
+            finishIfReady()
         }
-        .onChange(of: engineReady) { _ in
+        .onChange(of: vm.bootEngineReady) { _ in
+            finishIfReady()
+        }
+        .onChange(of: sequenceDone) { _ in
             finishIfReady()
         }
     }
 
     private func finishIfReady() {
-        guard error == nil, sequenceDone, engineReady, !locked else { return }
+        guard error == nil, sequenceDone, vm.bootEngineReady, !locked else { return }
         locked = true
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         withAnimation(.easeOut(duration: 0.2)) {
@@ -125,10 +126,9 @@ struct BootView: View {
             progress = 1.0
             avatarScale = 1.06
         }
+        let viewModel = vm
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) {
-            guard !entered else { return }
-            entered = true
-            onComplete()
+            viewModel.completeBootTransition()
         }
     }
 }

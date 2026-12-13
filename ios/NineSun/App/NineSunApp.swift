@@ -30,10 +30,8 @@ struct NineSunApp: App {
                 case .ready:
                     ChatView().transition(.opacity)
                 case .booting:
-                    BootView(engineReady: vm.bootEngineReady) {
-                        vm.completeBootTransition()
-                    }
-                    .transition(.opacity.combined(with: .scale(scale: 1.03)))
+                    BootView()
+                        .transition(.opacity.combined(with: .scale(scale: 1.03)))
                 case .failed(let msg):
                     BootView(error: msg)
                 }

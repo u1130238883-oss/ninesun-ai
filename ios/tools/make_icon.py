@@ -127,19 +127,18 @@ for x in range(-bh, S + bh, 76):
     d.polygon([(x, S), (x + bh, S - bh), (x + bh + 38, S - bh), (x + 38, S)], fill=INK)
 
 # 膠帶標籤
-tape = Image.new("RGBA", (380, 114), PAPER + (255,))
+tape = Image.new("RGBA", (520, 110), PAPER + (255,))
 t = ImageDraw.Draw(tape)
-t.rectangle([0, 0, 379, 113], outline=INK, width=8)
-t.text((190, 58), "AMY", font=ImageFont.truetype(FONT, 86), fill=INK, anchor="mm")
-for x in (0, 379):  # 鋸齒撕邊
-    for y in range(0, 114, 14):
+t.rectangle([0, 0, 519, 109], outline=INK, width=8)
+t.text((260, 57), "NINESUN", font=ImageFont.truetype(FONT, 78), fill=INK, anchor="mm")
+for x in (0, 519):  # 鋸齒撕邊
+    for y in range(0, 110, 14):
         t.polygon([(x, y), (x + (10 if x == 0 else -10), y + 7), (x, y + 14)], fill=(0, 0, 0, 0))
 tape = tape.rotate(-7, expand=True, resample=Image.BICUBIC)
 shadow = Image.new("RGBA", tape.size, INK + (160,))
 shadow.putalpha(ImageChops.multiply(tape.getchannel("A"), Image.new("L", tape.size, 160)))
-tx = (S - tape.width) // 2
-img.paste(shadow, (tx + 12, 792), shadow)
-img.paste(tape, (tx, 780), tape)
+img.paste(shadow, (262, 792), shadow)
+img.paste(tape, (250, 780), tape)
 
 out = os.path.join(os.path.dirname(__file__), "..", "NineSun", "Assets.xcassets", "AppIcon.appiconset", "icon-1024.png")
 img.save(out)

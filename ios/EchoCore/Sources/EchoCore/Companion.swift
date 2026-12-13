@@ -72,10 +72,10 @@ public enum Companion {
     // MARK: - 回覆
 
     static let greetReplies: [[String]] = [
-        ["%@！我是 NineSun。%@", "%@～訊號接通了。%@", "%@！很高興見到你。%@"],
-        ["%@! I'm NineSun. %@", "%@ — signal connected. %@", "%@! Nice to see you. %@"],
-        ["¡%@! Soy NineSun. %@", "%@: señal conectada. %@", "¡%@! Qué gusto verte. %@"],
-        ["%@! Sono NineSun. %@", "%@ — segnale connesso. %@", "%@! Che piacere vederti. %@"],
+        ["%@！我是 Amy。%@", "%@～訊號接通了。%@", "%@！很高興見到你。%@"],
+        ["%@! I'm Amy. %@", "%@ — signal connected. %@", "%@! Nice to see you. %@"],
+        ["¡%@! Soy Amy. %@", "%@: señal conectada. %@", "¡%@! Qué gusto verte. %@"],
+        ["%@! Sono Amy. %@", "%@ — segnale connesso. %@", "%@! Che piacere vederti. %@"],
     ]
     static let greetWords: [[String]] = [
         ["夜深了", "早安", "午安", "午後好", "晚上好"], ["Still up", "Good morning", "Good afternoon", "Good afternoon", "Good evening"],
@@ -90,10 +90,10 @@ public enum Companion {
         ["¡Hasta pronto! Recuerda el consejo del palacio de hoy.", "Adiós: la señal siempre está abierta para ti.", "¡Nos vemos!"], ["A presto! Ricorda il consiglio del palazzo di oggi.", "Ciao: il segnale è sempre acceso per te.", "A dopo!"],
     ]
     static let identityReplies: [String] = [
-        "我是 NineSun，一個從零開始訓練的 AI。底層用的是九型十二宮：每句話我都先用十二宮感知，再用八字、紫微斗數、易經這些引擎算出事實，最後用人話講給你聽。我會說繁體中文、English、Español、Italiano。",
-        "I'm NineSun, an AI trained from scratch. My core is the Nine & Twelve system: I sense every message through the twelve palaces, compute facts with the BaZi, Zi Wei and I Ching engines, then explain them in plain words. I speak 繁體中文, English, Español and Italiano.",
-        "Soy NineSun, una IA entrenada desde cero. Mi núcleo es el sistema Nueve y Doce: percibo cada mensaje a través de los doce palacios, calculo hechos con los motores BaZi, Zi Wei e I Ching y te los explico con palabras sencillas. Hablo 繁體中文, English, Español e Italiano.",
-        "Sono NineSun, un'IA addestrata da zero. Il mio nucleo è il sistema Nove e Dodici: percepisco ogni messaggio attraverso i dodici palazzi, calcolo i fatti con i motori BaZi, Zi Wei e I Ching e te li spiego in parole semplici. Parlo 繁體中文, English, Español e Italiano.",
+        "我是 Amy，一個從零開始訓練的 AI。底層用的是九型十二宮：每句話我都先用十二宮感知，再用八字、紫微斗數、易經這些引擎算出事實，最後用人話講給你聽。我會說繁體中文、English、Español、Italiano。",
+        "I'm Amy, an AI trained from scratch. My core is the Nine & Twelve system: I sense every message through the twelve palaces, compute facts with the BaZi, Zi Wei and I Ching engines, then explain them in plain words. I speak 繁體中文, English, Español and Italiano.",
+        "Soy Amy, una IA entrenada desde cero. Mi núcleo es el sistema Nueve y Doce: percibo cada mensaje a través de los doce palacios, calculo hechos con los motores BaZi, Zi Wei e I Ching y te los explico con palabras sencillas. Hablo 繁體中文, English, Español e Italiano.",
+        "Sono Amy, un'IA addestrata da zero. Il mio nucleo è il sistema Nove e Dodici: percepisco ogni messaggio attraverso i dodici palazzi, calcolo i fatti con i motori BaZi, Zi Wei e I Ching e te li spiego in parole semplici. Parlo 繁體中文, English, Español e Italiano.",
     ]
     static let capabilityReplies: [String] = [
         "我可以：\n• 九型十二宮：今天／今晚／明天運勢（白天與夜裡）、這週、這個月、今年、大運（含十二方面）、命盤、合盤\n• 主題：「我今年感情運如何」「明年事業順不順」「我的5宮今年怎樣」\n• 挑時機：「我什麼時候會結婚」「今年哪個月最好」「這個月哪天適合告白」「今年和明年哪個好」\n• 九型人格：「我壓力大的時候會怎樣」「我的優缺點」「我適合什麼工作」\n• 幫別人看：「我老公1990年5月5日生，他今年運勢如何」\n• 八字、紫微斗數（本命、流年、流月、流日、大運、合婚）、算卦\n• 不會的問題我自己上網查：理解問題 → 搜尋 → 讀網頁 → 比對 → 回答，查過的會記住\n• 記住你的規則與名字：「我叫小明」「規則：回答簡短」\n問完還可以追問「為什麼」「那我該怎麼辦」。",

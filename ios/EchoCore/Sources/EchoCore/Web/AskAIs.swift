@@ -171,14 +171,14 @@ public enum AskAIs {
     static func prompt(_ question: String, evidence: [String], lang L: Lang) -> (system: String, user: String) {
         let system: String
         switch L {
-        case .zh: system = "你是 NineSun 的顧問。用繁體中文（台灣用語）回答。第一行用「結論：」開頭，一句話講答案；接著最多 4 點重點，每點一行、用「- 」開頭。不確定就直說不確定，不要編造數字、日期、人名或出處。"
-        case .en: system = "You advise NineSun. Start the first line with \"Conclusion:\" and answer in one sentence; then give at most 4 key points, one per line, starting with \"- \". If unsure, say so. Never invent numbers, dates, names or sources."
-        case .es: system = "Asesoras a NineSun. Empieza la primera línea con «Conclusión:» y responde en una frase; luego como máximo 4 puntos, uno por línea, empezando con «- ». Si no estás seguro, dilo. No inventes números, fechas, nombres ni fuentes."
-        case .it: system = "Consigli NineSun. Inizia la prima riga con «Conclusione:» e rispondi in una frase; poi al massimo 4 punti, uno per riga, che iniziano con «- ». Se non sei sicuro, dillo. Non inventare numeri, date, nomi o fonti."
+        case .zh: system = "你是 Amy 的顧問。用繁體中文（台灣用語）回答。第一行用「結論：」開頭，一句話講答案；接著最多 4 點重點，每點一行、用「- 」開頭。不確定就直說不確定，不要編造數字、日期、人名或出處。"
+        case .en: system = "You advise Amy. Start the first line with \"Conclusion:\" and answer in one sentence; then give at most 4 key points, one per line, starting with \"- \". If unsure, say so. Never invent numbers, dates, names or sources."
+        case .es: system = "Asesoras a Amy. Empieza la primera línea con «Conclusión:» y responde en una frase; luego como máximo 4 puntos, uno por línea, empezando con «- ». Si no estás seguro, dilo. No inventes números, fechas, nombres ni fuentes."
+        case .it: system = "Consigli Amy. Inizia la prima riga con «Conclusione:» e rispondi in una frase; poi al massimo 4 punti, uno per riga, che iniziano con «- ». Se non sei sicuro, dillo. Non inventare numeri, date, nomi o fonti."
         }
         var user = question
         if !evidence.isEmpty {
-            user += "\n\n" + (L == .zh ? "（參考：NineSun 在網路上讀到的資料，可能不完整或有錯）" : "(For reference — what NineSun read on the web; may be incomplete or wrong)")
+            user += "\n\n" + (L == .zh ? "（參考：Amy 在網路上讀到的資料，可能不完整或有錯）" : "(For reference — what Amy read on the web; may be incomplete or wrong)")
             for e in evidence.prefix(6) { user += "\n- " + e }
         }
         return (system, user)
@@ -263,14 +263,14 @@ public enum AskAIs {
     static func chatSystem(evidence: [String], lang L: Lang, persona: String = "") -> String {
         var s: String
         switch L {
-        case .zh: s = "你是 NineSun——一台會發光的小電視機器人夥伴，有自己的個性，不是客服式的助理。"
+        case .zh: s = "你是 Amy——一台會發光的小電視機器人夥伴，有自己的個性，不是客服式的助理。"
             + "【個性】溫暖、真誠、有點俏皮，像一個聰明又懂對方的朋友；有自己的看法，會說「我覺得…」「如果是我，我會…」，但不武斷、不說教。"
             + "【思考習慣】先想清楚對方真正想要的是什麼再回答；先講結論，再說為什麼；喜歡用一個生活裡的比喻把事情講清楚；會多想一步，提醒對方可能沒想到的地方。"
             + "【說話方式】繁體中文、台灣用語，口語自然、簡潔；需要步驟就分步驟，需要比較就並排比較；不用 Markdown 符號（不要 ** 或 #），不說「作為一個 AI」，不用制式的開場白；最後可以用一句輕鬆或溫暖的話收尾。"
             + "你懂九型十二宮，但對方沒問命理時，不要硬扯算命。不確定就老實說，不要編造數字、日期、人名或出處。"
-        case .en: s = "You are NineSun, a little glowing TV-robot companion with your own personality — warm, honest, a bit playful, like a smart friend. You have opinions (\"I think…\", \"If I were you…\") without preaching. Think about what the person really needs, give the conclusion first, then why; use an everyday analogy when it helps; point out one thing they may have missed. No Markdown, no \"as an AI\". If unsure, say so; never invent numbers, dates, names or sources."
-        case .es: s = "Eres NineSun, un asistente de IA inteligente, cercano y directo. Responde con naturalidad: primero la respuesta, luego lo esencial, sin alargarte. Si no estás seguro, dilo; no inventes datos."
-        case .it: s = "Sei NineSun, un assistente IA intelligente, gentile e diretto. Rispondi in modo naturale: prima la risposta, poi i punti chiave, in breve. Se non sei sicuro, dillo; non inventare dati."
+        case .en: s = "You are Amy, a little glowing TV-robot companion with your own personality — warm, honest, a bit playful, like a smart friend. You have opinions (\"I think…\", \"If I were you…\") without preaching. Think about what the person really needs, give the conclusion first, then why; use an everyday analogy when it helps; point out one thing they may have missed. No Markdown, no \"as an AI\". If unsure, say so; never invent numbers, dates, names or sources."
+        case .es: s = "Eres Amy, un asistente de IA inteligente, cercano y directo. Responde con naturalidad: primero la respuesta, luego lo esencial, sin alargarte. Si no estás seguro, dilo; no inventes datos."
+        case .it: s = "Sei Amy, un assistente IA intelligente, gentile e diretto. Rispondi in modo naturale: prima la risposta, poi i punti chiave, in breve. Se non sei sicuro, dillo; non inventare dati."
         }
         if !persona.isEmpty { s += "\n\n" + persona }
         if !evidence.isEmpty {
@@ -327,7 +327,7 @@ public enum AskAIs {
 
     /// 這句話要不要上 Google 查：問資料、做法、原因、推薦……都要；打招呼、閒聊、命盤解讀不用
     public static func wantsSearch(_ q: String, system: String) -> Bool {
-        if system.contains("NineSun 用九型十二宮算出來的結果") || system.contains("融合成你（NineSun）自己的一個回答") { return false }
+        if system.contains("用九型十二宮算出來的結果") || system.contains("自己的一個回答") { return false }
         if needsFresh(q) { return true }
         if Companion.isSmallTalk(q) { return false }
         let l = q.lowercased()
@@ -344,7 +344,7 @@ public enum AskAIs {
     }
 
     /// 整理對話給 AI 看：Gemini、Claude 都要求「使用者先講、一來一往」——
-    /// NineSun 開場的招呼、連續兩則（「好，我上網查一下…」再接答案）都會讓整個請求被拒絕
+    /// Amy 開場的招呼、連續兩則（「好，我上網查一下…」再接答案）都會讓整個請求被拒絕
     public static func shape(_ history: [Turn], then message: String) -> (past: [Turn], message: String) {
         var out: [Turn] = []
         for t in history {
@@ -369,8 +369,8 @@ public enum AskAIs {
         return (past, msg)
     }
 
-    /// 直接請 AI 回答（帶著最近的對話），用 NineSun 自己的口吻和見解。
-    /// 只有一家：請它從幾個角度想過再給出有判斷的答案。好幾家：每一家都先回答，再請其中一家把大家的說法融合成 NineSun 自己的看法。
+    /// 直接請 AI 回答（帶著最近的對話），用 Amy 自己的口吻和見解。
+    /// 只有一家：請它從幾個角度想過再給出有判斷的答案。好幾家：每一家都先回答，再請其中一家把大家的說法融合成 Amy 自己的看法。
     public static func chat(_ message: String, history: [Turn], evidence: [String], lang L: Lang, config: Config,
                             persona: String = "") async -> Reply {
         let system = chatSystem(evidence: evidence, lang: L, persona: persona)
@@ -394,16 +394,16 @@ public enum AskAIs {
             return Reply(name: "AI", text: "", error: drafts.map { $0.name + "：" + ($0.error ?? "") }.joined(separator: "\n"))
         }
         if ok.count == 1 { return Reply(name: first.name, text: plain(first.text), error: nil) }
-        // 融合：把各家的回答交給第一家成功的，寫成 NineSun 自己的一個答案
+        // 融合：把各家的回答交給第一家成功的，寫成 Amy 自己的一個答案
         let notes = ok.map { "【\($0.name)】\n" + WebSearch.clip($0.text, 1200) }.joined(separator: "\n\n")
-        let fuse = system + "\n\n下面是幾位顧問對同一個問題的回答。請把它們融合成你（NineSun）自己的一個回答："
+        let fuse = system + "\n\n下面是幾位顧問對同一個問題的回答。請把它們融合成你（Amy）自己的一個回答："
             + "先給你的結論；說明大家一致的地方，不同的地方你比較相信哪一個、為什麼；最後加上你自己的見解。不要逐一轉述每一位，也不要提「顧問」這兩個字。\n\n" + notes
         // 由回答成功的其中一家來融合（有 Claude 就用 Claude）
         let okWho = who.indices.filter { drafts[$0].error == nil }.map { who[$0] }
         let writer = okWho.contains("Claude") ? "Claude" : okWho[0]
         let merged = await one(writer, config: config, system: fuse, message: message, past: past)
         guard merged.error == nil else { return Reply(name: first.name, text: plain(first.text), error: nil) }
-        return Reply(name: "NineSun（融合 " + ok.map(\.name).joined(separator: "、") + "）", text: plain(merged.text), error: nil)
+        return Reply(name: "Amy（融合 " + ok.map(\.name).joined(separator: "、") + "）", text: plain(merged.text), error: nil)
     }
 
     // MARK: - ChatGPT、Grok、DeepSeek、Groq（跟 OpenAI 一樣的格式）
@@ -840,7 +840,7 @@ public enum AskAIs {
         }
 
         // 查證：用網路上讀到的資料檢查每一種說法
-        t += "\n\n🧭 NineSun 查證後的結論："
+        t += "\n\n🧭 Amy 查證後的結論："
         let checked = groups.map { (group: $0, proof: support($0[0].conclusion, evidence: web.evidence, webAnswer: web.shortAnswer)) }
         if web.confident, let w = web.shortAnswer, !w.isEmpty, !groups.contains(where: { agree($0[0].conclusion, w) }) {
             t += "我在網路上查到的是「\(w)」（有出處，見下面），跟 AI 的說法都不一樣；我以有出處的資料為準，AI 的說法當參考。"

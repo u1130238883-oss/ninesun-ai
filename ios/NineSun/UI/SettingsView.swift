@@ -76,10 +76,10 @@ struct SettingsView: View {
                 label(T("自動偵測訊息語言", "Auto-detect message language", "Detectar idioma del mensaje", "Rileva lingua del messaggio"), "")
             }
             .tint(Theme.hazard)
-            Text(T("開啟時，NineSun 用你每則訊息的語言回覆；關閉時固定用介面語言。",
-                   "When on, NineSun replies in the language of each message; when off, it always uses the interface language.",
-                   "Activado, NineSun responde en el idioma de cada mensaje; desactivado, usa siempre el idioma de la interfaz.",
-                   "Attivo: NineSun risponde nella lingua di ogni messaggio; disattivo: usa sempre la lingua dell'interfaccia."))
+            Text(T("開啟時，Amy 用你每則訊息的語言回覆；關閉時固定用介面語言。",
+                   "When on, Amy replies in the language of each message; when off, it always uses the interface language.",
+                   "Activado, Amy responde en el idioma de cada mensaje; desactivado, usa siempre el idioma de la interfaz.",
+                   "Attivo: Amy risponde nella lingua di ogni messaggio; disattivo: usa sempre la lingua dell'interfaccia."))
                 .font(.system(size: 12, weight: .medium)).foregroundColor(Theme.dim)
         }
     }
@@ -239,7 +239,7 @@ struct SettingsView: View {
     // MARK: - 大腦
 
     private var brainSection: some View {
-        section(T("NineSun 的大腦", "NineSun's brain", "Cerebro de NineSun", "Cervello di NineSun") + " · BRAIN") {
+        section(T("Amy 的大腦", "Amy's brain", "Cerebro de Amy", "Cervello di Amy") + " · BRAIN") {
             // 模型自己有開關（開著＝用大腦思考；關掉＝不用它，也從記憶體放掉）
             ForEach(ModelStore.models) { m in modelRow(m) }
             // 成人模式：要確認滿 18 歲才打開

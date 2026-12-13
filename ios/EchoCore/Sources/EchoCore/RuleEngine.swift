@@ -228,7 +228,9 @@ public struct RuleBook: Codable, Equatable {
     public func enforce(_ reply: String) -> String {
         var s = reply
         let cjk = RuleBook.isCJK(reply)
-        if let name = aiName { s = s.replacingOccurrences(of: "NineSun", with: name) }
+        if let name = aiName {
+            s = s.replacingOccurrences(of: "Amy", with: name).replacingOccurrences(of: "NineSun", with: name)
+        }
         for r in rules where r.kind == .ban && !r.a.isEmpty {
             s = s.replacingOccurrences(of: r.a, with: String(repeating: "＊", count: r.a.count), options: .caseInsensitive)
         }

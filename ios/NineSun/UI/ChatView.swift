@@ -3,11 +3,9 @@ import SwiftUI
 
 struct ChatView: View {
     @EnvironmentObject var vm: ChatViewModel
-    @State private var input = ""
     @State private var showSettings = false
     @State private var showChart = false
     @State private var showLangPicker = false
-    @FocusState private var focused: Bool
     /// 回答寫到一半往上滑去看前面：不要一直把畫面拉回最新的字；滑回最下面、按「↓」或送出新訊息時才再跟著
     @State private var follow = true
     @State private var track = ChatScrollTrack()
@@ -36,7 +34,13 @@ struct ChatView: View {
                 header
                 messages
                 quickBar
-                inputBar
+                ChatInputBar(
+                    canSend: vm.canSend,
+                    translateOn: vm.translateOn,
+                    translateTarget: vm.translateTarget,
+                    language: vm.language,
+                    onSend: { text in vm.send(text) }
+                )
             }
             if showLangPicker { langPicker }
         }
@@ -58,10 +62,10 @@ struct ChatView: View {
     private var header: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
-                TVAvatar(mood: mood, size: 52)
+                TVAvatar(mood: mood, size: 52).equatable()
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
-                        Text("NineSun").font(Theme.display(24)).foregroundColor(Theme.paper)
+                        Text("Amy").font(Theme.display(24)).foregroundColor(Theme.paper)
                             .lineLimit(1).minimumScaleFactor(0.6).fixedSize(horizontal: true, vertical: false)
                         TagLabel(text: vm.thinking ? "RECEIVING" : "ONLINE",
                                  bg: vm.thinking ? Theme.orange : Theme.hazard)
@@ -118,6 +122,7 @@ struct ChatView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 // 使用 VStack 取代 LazyVStack：避免鍵盤展開＋串流更新＋scrollTo 時 LazyVStack 估算高度錯位導致整頁變空白
+                // 歷史泡泡已透過 .equatable() 隔離，串流時僅重繪最底部的 live 泡泡，大幅提升 120Hz 流暢度
                 VStack(spacing: 14) {
                     if vm.turns.count > visibleLimit {
                         Button {
@@ -135,10 +140,15 @@ struct ChatView: View {
                         }
                     }
                     ForEach(shownTurns) { t in
-                        MessageBubble(turn: t).id(t.id)
+                        MessageBubble(turn: t, lang: vm.language) { turn, up in
+                            vm.feedback(turn, positive: up)
+                        }
+                        .equatable()
+                        .id(t.id)
                     }
                     if let s = vm.streaming {
-                        MessageBubble(turn: liveTurn(s), live: true)
+                        MessageBubble(turn: liveTurn(s), live: true, lang: vm.language)
+                            .equatable()
                             .id("live")
                     }
                     Color.clear.frame(height: 4).id("bottom")
@@ -180,7 +190,7 @@ struct ChatView: View {
                 }
             }
             // 點聊天內容會把鍵盤收起來；按鈕照常可按
-            .simultaneousGesture(TapGesture().onEnded { focused = false })
+            .simultaneousGesture(TapGesture().onEnded { hideKeyboard() })
         }
     }
 
@@ -277,7 +287,7 @@ struct ChatView: View {
             HStack(spacing: 8) {
                 ForEach(quick, id: \.self) { q in
                     Button {
-                        focused = false
+                        hideKeyboard()
                         vm.send(q)
                     } label: {
                         Text(q)
@@ -295,15 +305,26 @@ struct ChatView: View {
             .padding(.vertical, 8)
         }
     }
+}
 
-    // MARK: - 輸入
+/// 獨立輸入列：將輸入文字與鍵盤焦點狀態隔離在子視圖，打字時絕不重繪整個聊天記錄，輸入與收起鍵盤更跟手流暢。
+private struct ChatInputBar: View {
+    let canSend: Bool
+    let translateOn: Bool
+    let translateTarget: String
+    let language: Lang
+    let onSend: (String) -> Void
 
-    private var inputBar: some View {
+    @State private var input = ""
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        let _ = language
         HStack(spacing: 10) {
-            TextField("", text: $input, prompt: Text(vm.translateOn
+            TextField("", text: $input, prompt: Text(translateOn
                     ? T("直接輸入，翻成", "Type to translate into ", "Escribe para traducir al ", "Scrivi per tradurre in ")
-                        + (ChatViewModel.translateLangs.first { $0.code == vm.translateTarget }?.name ?? "")
-                    : T("對 NineSun 發送訊號…", "Send a signal to NineSun…", "Envía una señal a NineSun…", "Invia un segnale a NineSun…")).foregroundColor(Theme.dim), axis: .vertical)
+                        + (ChatViewModel.translateLangs.first { $0.code == translateTarget }?.name ?? "")
+                    : T("對 Amy 發送訊號…", "Send a signal to Amy…", "Envía una señal a Amy…", "Invia un segnale ad Amy…")).foregroundColor(Theme.dim), axis: .vertical)
                 .lineLimit(1...4)
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundColor(Theme.paper)
@@ -322,9 +343,9 @@ struct ChatView: View {
                 }
                 .foregroundColor(Theme.ink)
                 .frame(width: 84, height: 44)
-                .background(Slanted(skew: 10).fill(vm.canSend && !input.isEmpty ? Theme.hazard : Theme.panelHi))
+                .background(Slanted(skew: 10).fill(canSend && !input.isEmpty ? Theme.hazard : Theme.panelHi))
             }
-            .disabled(!vm.canSend || input.trimmingCharacters(in: .whitespaces).isEmpty)
+            .disabled(!canSend || input.trimmingCharacters(in: .whitespaces).isEmpty)
         }
         .padding(.horizontal, 16)
         .padding(.top, 4)
@@ -336,24 +357,32 @@ struct ChatView: View {
         let t = input
         input = ""
         focused = false
-        vm.send(t)
+        onSend(t)
     }
 }
 
-/// 訊號強度條（只在思考／接收中動畫，閒置不跑無謂計時器）。
+/// 訊號強度條（閒置零計時器開銷，只在思考／接收中透過 TimelineView 播放波浪動畫）。
 struct SignalBars: View {
     var active: Bool
-    @State private var t = 0
     var body: some View {
-        HStack(alignment: .bottom, spacing: 2) {
-            ForEach(0..<4, id: \.self) { i in
-                Rectangle()
-                    .fill(active || (t + i) % 4 != 0 ? Theme.hazard : Theme.panelHi)
-                    .frame(width: 4, height: CGFloat(6 + i * 4))
+        if active {
+            bars(step: nil)
+        } else {
+            TimelineView(.periodic(from: .now, by: 0.18)) { ctx in
+                let step = Int(ctx.date.timeIntervalSinceReferenceDate / 0.18)
+                bars(step: step)
             }
         }
-        .onReceive(Timer.publish(every: 0.2, on: .main, in: .common).autoconnect()) { _ in
-            if !active { t += 1 }
+    }
+
+    private func bars(step: Int?) -> some View {
+        HStack(alignment: .bottom, spacing: 2) {
+            ForEach(0..<4, id: \.self) { i in
+                let lit = step == nil || (step! + i) % 4 != 0
+                Rectangle()
+                    .fill(lit ? Theme.hazard : Theme.panelHi)
+                    .frame(width: 4, height: CGFloat(6 + i * 4))
+            }
         }
     }
 }

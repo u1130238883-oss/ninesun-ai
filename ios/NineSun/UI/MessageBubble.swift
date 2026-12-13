@@ -1,10 +1,15 @@
 import EchoCore
 import SwiftUI
 
-struct MessageBubble: View {
-    @EnvironmentObject var vm: ChatViewModel
+struct MessageBubble: View, Equatable {
     let turn: ChatTurn
     var live = false
+    var lang: Lang = UILang.current
+    var onFeedback: ((ChatTurn, Bool) -> Void)? = nil
+
+    static func == (lhs: MessageBubble, rhs: MessageBubble) -> Bool {
+        lhs.turn == rhs.turn && lhs.live == rhs.live && lhs.lang == rhs.lang
+    }
 
     var body: some View {
         if turn.role == .user {
@@ -23,10 +28,10 @@ struct MessageBubble: View {
             HStack(alignment: .top, spacing: 0) {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 6) {
-                        TagLabel(text: "NINESUN", fg: Theme.ink, bg: Theme.signal)
+                        TagLabel(text: "AMY", fg: Theme.ink, bg: Theme.signal)
                         if let badge, turn.speak == nil { TagLabel(text: badge.0, fg: badge.2, bg: badge.1) }
                         if let p = turn.palace {
-                            TagLabel(text: UILang.current == .zh ? "感 \(NT.label(p))" : T("", "PALACE \(p)", "PALACIO \(p)", "PALAZZO \(p)"), fg: Theme.hazard, bg: Theme.panelHi)
+                            TagLabel(text: lang == .zh ? "感 \(NT.label(p))" : T("", "PALACE \(p)", "PALACIO \(p)", "PALAZZO \(p)"), fg: Theme.hazard, bg: Theme.panelHi)
                         }
                     }
                     Text(turn.text)
@@ -38,9 +43,9 @@ struct MessageBubble: View {
                     if let card = turn.card {
                         FortuneCardView(card: card)
                     }
-                    if !live, let say = turn.speak, let lang = turn.speakLang {
+                    if !live, let say = turn.speak, let speakLang = turn.speakLang {
                         Button {
-                            Speaker.shared.say(say, lang: lang)
+                            Speaker.shared.say(say, lang: speakLang)
                         } label: {
                             Label(T("再念一次", "Play again", "Escuchar otra vez", "Riascolta"), systemImage: "speaker.wave.2.fill")
                                 .font(.system(size: 12, weight: .black))
@@ -68,7 +73,7 @@ struct MessageBubble: View {
         HStack(spacing: 10) {
             ForEach([true, false], id: \.self) { up in
                 Button {
-                    vm.feedback(turn, positive: up)
+                    onFeedback?(turn, up)
                 } label: {
                     Image(systemName: up ? "hand.thumbsup.fill" : "hand.thumbsdown.fill")
                         .font(.system(size: 12, weight: .bold))
@@ -183,12 +188,16 @@ struct FortuneCardView: View {
             .background(
                 ZStack {
                     Theme.ink
-                    VStack(spacing: 3) {
-                        ForEach(0..<60, id: \.self) { _ in Rectangle().fill(color.opacity(0.05)).frame(height: 1) }
+                    Canvas { ctx, sz in
+                        var y: CGFloat = 0
+                        while y < sz.height {
+                            ctx.fill(Path(CGRect(x: 0, y: y, width: sz.width, height: 1)), with: .color(color.opacity(0.05)))
+                            y += 4
+                        }
                     }
                 }
             )
-            // 掃描線比內容高時會往上溢出、蓋住標題列（「上網查到的資料」只剩一半）：背景要裁在內容範圍內
+            // 掃描線裁在內容範圍內
             .clipped()
         }
         .clipShape(RoundedRectangle(cornerRadius: 10))

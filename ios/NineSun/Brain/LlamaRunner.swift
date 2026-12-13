@@ -118,8 +118,12 @@ final class LlamaRunner {
         }
         guard let m else { throw Failure.load((path as NSString).lastPathComponent) }
         var cp = llama_context_default_params()
-        let n = threads ?? max(1, min(6, ProcessInfo.processInfo.activeProcessorCount - 2))
-        let nb = batchThreads ?? n
+        let cores = ProcessInfo.processInfo.activeProcessorCount
+        // iPhone 6 核心（2 P-core + 4 E-core）：前景 GPU 單字解碼只用 2 個大核避免小核拖慢同步，批次 prefill 用 4 核
+        let defaultDecode = gpu ? (cores <= 6 ? 2 : min(4, cores - 2)) : max(1, min(2, cores))
+        let defaultBatch = gpu ? min(6, max(2, cores - 2)) : max(2, min(4, cores - 2))
+        let n = threads ?? defaultDecode
+        let nb = batchThreads ?? defaultBatch
         cp.n_ctx = UInt32(contextSize)
         cp.n_batch = UInt32(batchSize)
         cp.n_ubatch = UInt32(batchSize)

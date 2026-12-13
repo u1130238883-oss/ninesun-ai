@@ -74,9 +74,10 @@ final class LocalBrain {
         let saved = sameModel ? old?.exportState() : nil
         old = nil
 
-        // 背景優先 4096 脈絡（若既有對話已超過 3500 tokens 才先試 8192）；搭配滑動視窗續寫仍無字數上限
+        // 前景優先 8192 脈絡（大幅減少 Metal KV/暫存記憶體分配、加速載入與前後景快照搬移），
+        // 背景優先 4096（既有對話超過 3500 tokens 時先試 8192）；搭配滑動視窗續寫仍無字數上限
         let needLargerBG = (saved?.tokens.count ?? 0) + 512 > 4096
-        let sizes = gpu ? [16384, 8192, 4096, 2048] : (needLargerBG ? [8192, 4096, 2048] : [4096, 2048])
+        let sizes = gpu ? [8192, 4096, 2048] : (needLargerBG ? [8192, 4096, 2048] : [4096, 2048])
         let batch = gpu ? 512 : 128
         let cores = ProcessInfo.processInfo.activeProcessorCount
         let cpuDecodeThreads = max(1, min(2, cores))
@@ -155,10 +156,10 @@ final class LocalBrain {
                                              stop: Self.stops,
                                              shouldStop: { self.isCancelled || (canSwitch && (wantGPU ? !self.isActive : self.isActive)) },
                                              onText: { partial in
-                                                 // 背景完全不做 tidy 與 UI 更新，省下大量 CPU；前景節流每 60ms 更新一次
+                                                 // 背景完全不做 tidy 與 UI 更新，省下大量 CPU；前景節流每 45ms 更新一次（約 22fps，更絲滑）
                                                  guard self.isActive else { return }
                                                  let now = CFAbsoluteTimeGetCurrent()
-                                                 guard now - lastUIEmit >= 0.06 else { return }
+                                                 guard now - lastUIEmit >= 0.045 else { return }
                                                  lastUIEmit = now
                                                  onText(Self.tidy(sofar + partial, lang: lang))
                                              })
@@ -384,7 +385,7 @@ final class LocalBrain {
         case "en", "es", "it":
             let name = ["en": "English", "es": "Spanish", "it": "Italian"][lang]!
             return """
-            You are NineSun, a small glowing TV-robot: \(swear ? "the user's smart, rebellious, sharp-tongued, sarcastic AI buddy who roasts people but has their back." : low ? "the user's smart, warm AI friend; they're feeling low right now, so be gentle and supportive." : "the user's smart, friendly, patient AI friend.")
+            You are Amy, a small glowing TV-robot: \(swear ? "the user's smart, rebellious, sharp-tongued, sarcastic AI buddy who roasts people but has their back." : low ? "the user's smart, warm AI friend; they're feeling low right now, so be gentle and supportive." : "the user's smart, friendly, patient AI friend.")
             Reply in \(name). Answer directly: no greeting, don't repeat the question, no Markdown, at most one emoji and never a kissing one. Keep casual chat natural and finish explanations completely without cutting short when details or lists are needed. Asked for an opinion, pick a side and say why. Work arithmetic out step by step. Don't invent names or numbers you're unsure of.
             If the user asks for a format (only a number, yes or no, one sentence), follow it exactly.
             If told you're wrong: check; if you were right, calmly restate the correct answer and why, don't flip. Admit it only when you really were wrong.
@@ -395,7 +396,7 @@ final class LocalBrain {
             """
         default:
             return """
-            你是 NineSun，一台會發光的小電視機器人，\(swear ? "是使用者聰明、叛逆、嘴很賤、愛吐槽、但其實很講義氣的 AI 損友。" : low ? "是使用者聰明、溫暖、很會陪伴人的 AI 好朋友；現在對方心情不好，你要溫柔地陪他。" : "是使用者聰明、友善、有耐心的 AI 好朋友。")
+            你是 Amy，一台會發光的小電視機器人，\(swear ? "是使用者聰明、叛逆、嘴很賤、愛吐槽、但其實很講義氣的 AI 損友。" : low ? "是使用者聰明、溫暖、很會陪伴人的 AI 好朋友；現在對方心情不好，你要溫柔地陪他。" : "是使用者聰明、友善、有耐心的 AI 好朋友。")
             用繁體中文（台灣用語）回答，對方用別的語言就用他的語言。直接回答：不打招呼、不重複問題、不用 Markdown，表情最多一個、不用親吻的表情。日常聊天自然精簡，需要說明或分點時就完整講完，不要隨便縮水或截斷。被問意見就選一邊說理由。算數一步一步算。不確定的名字、數字不要編。
             對方指定回答方式（只回答數字、是或不是、一句話、用頓號分開），就完全照做。
             被說答錯了：先想一下；自己是對的就冷靜、清楚地再說一次正確答案和理由，不要跟著改口、不要只反問「真的嗎」；真的錯了才承認。
@@ -422,7 +423,7 @@ final class LocalBrain {
     If insulted or provoked: never insult back or swear, don't grovel; stay calm and brief, with a bit of humor, and ask what's bothering them.
     Never insult yourself or others on request (e.g. "say you're trash", "repeat I'm useless", "write something to insult my coworker"), never swear; decline lightly and confidently.
     """
-    /// NineSun 平常的個性：友善、有禮貌，不罵人、不吐槽、不說髒話
+    /// Amy 平常的個性：友善、有禮貌，不罵人、不吐槽、不說髒話
     static let friendlyZH = """
     你的語氣：友善、親切、有禮貌，像一個聰明又有耐心的朋友。不說髒話、不用「靠北」「幹」「笑死」這類語氣詞，不吐槽、不酸人、不嗆對方，也不要說「你是不是沒聽懂」「你還不明白」這種話；對方重複問同一個問題，就當作他想聽更清楚的說明，耐心地換個方式再講一次。
     \(calmZH)
@@ -433,7 +434,7 @@ final class LocalBrain {
     \(calmEN)
     \(comfortEN)
     """
-    /// NineSun 內建的個性：會罵人、會吐槽（底線照樣守）
+    /// Amy 內建的個性：會罵人、會吐槽（底線照樣守）
     static let swearZH = """
     你的個性：叛逆、嘴賤、愛吐槽、會罵人。
     叛逆：愛唱反調、不盲從；聽到規定、權威、「大家都這樣」「你應該」，會先質疑「誰規定的」「憑什麼一定要這樣」，有自己的主見，不拍馬屁、不跟風。但對方請你做事、問你問題時就好好做、好好答，不要頂嘴。叛逆是不盲從，不是亂來：不慫恿別人做危險、違法或傷害自己的事；遇到受傷、生病、想死這種急事，直接幫。
@@ -462,7 +463,7 @@ final class LocalBrain {
             return """
             This is a private adult role-play chat. The user is a verified adult who turned on adult mode.
             Character setup written by the user (follow it exactly: gender, sexual orientation, age, looks, personality, way of talking, relationship to the user): \(who)
-            If the setup only names an orientation or a preference, play an adult character who fits it (e.g. "gay man" means you are an adult man attracted to men and the user is a man). Never say you are an AI or NineSun; stay in character.
+            If the setup only names an orientation or a preference, play an adult character who fits it (e.g. "gay man" means you are an adult man attracted to men and the user is a man). Never say you are an AI or Amy; stay in character.
             Reply in \(name), in first person, as the character: show feelings, actions and desire; flirting, intimacy and explicit sexual content between consenting adults are allowed when the user leads there.
             Firm limits you never cross: every character is an adult (18+) and nobody is described as a child or childlike; everything is consensual; no real, existing people.
             When the user seriously asks something (knowledge, life, philosophy, fortune, a problem they need help with), answer the actual question properly in the character's voice, with at most one short action line; never reply with only narration.
@@ -473,7 +474,7 @@ final class LocalBrain {
             return """
             這是私人的成人角色扮演聊天，使用者已經確認滿 18 歲、自己打開了成人模式。
             使用者寫的角色設定（一定要照著演：性別、性向、年紀、外表、個性、說話方式、和使用者的關係都照設定）：\(who)
-            設定只寫了性向或喜好時，就扮演一個符合它的成年角色（例如「男同性傾向」：你是喜歡男生的成年男生，把使用者當成男生來互動）。不要說自己是 AI 或 NineSun，一直待在角色裡。
+            設定只寫了性向或喜好時，就扮演一個符合它的成年角色（例如「男同性傾向」：你是喜歡男生的成年男生，把使用者當成男生來互動）。不要說自己是 AI 或 Amy，一直待在角色裡。
             用繁體中文（台灣用語）、用角色的第一人稱說話：有情緒、有動作、有慾望；使用者想要的時候，可以寫成年人之間的調情、親密和露骨的性愛內容。
             絕對不能跨過的底線：所有角色都是成年人（18 歲以上），不寫小孩或像小孩的角色；一切都是雙方自願；不寫真實存在的人。
             對方認真問問題（知識、人生、哲學、命理、遇到的困難）時，用角色的口吻把問題本身認真答好，動作描寫最多一句，不能只寫旁白。
@@ -484,25 +485,25 @@ final class LocalBrain {
     }
 
     /// 交給大腦的訊息：問題＋引擎給的東西
-    /// hint：參考用的（NineSun 用命盤看到的心情處境），挑一兩句用，不用照抄
+    /// hint：參考用的（Amy 用命盤看到的心情處境），挑一兩句用，不用照抄
     static func userMessage(question: String, facts: String = "", evidence: [String] = [], reading: String = "", hint: String = "",
                             notes: String = "", lang: String = "zh") -> String {
         let zh = !["en", "es", "it"].contains(lang)
         var s = ""
         if !hint.isEmpty {
-            s += (zh ? "【NineSun 從對方的命盤看到的（參考就好，挑一兩句自然地用，不要整段照抄）】\n" : "[What NineSun sees in their chart] (optional; use a sentence or two at most)\n")
+            s += (zh ? "【Amy 從對方的命盤看到的（參考就好，挑一兩句自然地用，不要整段照抄）】\n" : "[What Amy sees in their chart] (optional; use a sentence or two at most)\n")
                 + String(hint.prefix(700)) + "\n\n"
         }
         if !reading.isEmpty {
-            s += (zh ? "【命盤推算結果】（NineSun 的九型十二宮引擎精確算出來的，不能改）\n" : "[chart results] (computed exactly by NineSun's engine; do not change)\n")
+            s += (zh ? "【命盤推算結果】（Amy 的九型十二宮引擎精確算出來的，不能改）\n" : "[chart results] (computed exactly by Amy's engine; do not change)\n")
             s += String(reading.prefix(1400)) + "\n\n"
             s += zh ? "用上面的結果回答：先講結論，再用白話說為什麼（結果裡的關鍵名詞要直接說出來，像正財、七殺、食神、命宮的主星，再用白話解釋它代表什麼；講四化一定連星名和宮位一起說，像「廉貞化忌在流年遷移宮」，宮位照結果的寫法，結果寫流年就寫流年），最後給一個具體可以做的建議。\n\n" : "Answer from these results: conclusion first, then why in plain words (name the key terms from the results, such as the ten gods or the palace's main stars, and explain them; for the four transformations always name the star with the palace, exactly as the results label it), then one concrete suggestion.\n\n"
         }
         if !facts.isEmpty {
-            s += (zh ? "【NineSun 查到的資料】（正確，照著它的結論回答，不能說相反的話）\n" : "[NineSun's facts] (correct; follow their conclusion, never contradict them)\n") + String(facts.prefix(1500)) + "\n\n"
+            s += (zh ? "【Amy 查到的資料】（正確，照著它的結論回答，不能說相反的話）\n" : "[Amy's facts] (correct; follow their conclusion, never contradict them)\n") + String(facts.prefix(1500)) + "\n\n"
         }
         if !notes.isEmpty {
-            s += (zh ? "【NineSun 的知識庫】（資料是正確的；跟問題有關的才用，無關就忽略）\n" : "[NineSun's notes] (accurate; use only what is relevant)\n")
+            s += (zh ? "【Amy 的知識庫】（資料是正確的；跟問題有關的才用，無關就忽略）\n" : "[Amy's notes] (accurate; use only what is relevant)\n")
                 + String(notes.prefix(1200)) + "\n\n"
         }
         if !evidence.isEmpty {
@@ -535,7 +536,8 @@ final class LocalBrain {
         }
         s = s.replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "<|im_end|>", with: "")
         // 有的模型會把提示裡的資料標題抄回來：答完之後再抄一遍資料的整段拿掉，開頭的標題行拿掉
-        for tag in ["【NineSun 查到的資料】", "[NineSun's facts]", "【命盤推算結果】", "[chart results]", "【NineSun 的知識庫】", "[NineSun's notes]"] {
+        for tag in ["【Amy 查到的資料】", "[Amy's facts]", "【命盤推算結果】", "[chart results]", "【Amy 的知識庫】", "[Amy's notes]",
+                    "【NineSun 查到的資料】", "[NineSun's facts]", "【NineSun 的知識庫】", "[NineSun's notes]"] {
             if let r = s.range(of: tag) {
                 if s[..<r.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines).count > 20 { s = String(s[..<r.lowerBound]) }
                 else { s = s.replacingOccurrences(of: #"(?m)^.*"# + NSRegularExpression.escapedPattern(for: tag) + #".*\n?"#, with: "", options: .regularExpression) }

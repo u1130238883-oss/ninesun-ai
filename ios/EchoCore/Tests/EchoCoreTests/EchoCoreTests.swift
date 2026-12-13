@@ -584,7 +584,7 @@ final class EchoCoreTests: XCTestCase {
         let ctx = EchoEngine.Context(now: date(2026, 5, 1, 10))
 
         let who = engine.reply(to: "你是誰", context: ctx)
-        XCTAssertTrue(who.turn.text.contains("NineSun"), who.turn.text)
+        XCTAssertTrue(who.turn.text.contains("Amy"), who.turn.text)
 
         // 問 NineSun 自己的事：不拿去上網查（日常問題在 App 裡交給 AI，不存固定答案）
         let song = engine.reply(to: "你會唱歌嗎", context: ctx)

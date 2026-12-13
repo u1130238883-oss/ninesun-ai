@@ -219,7 +219,7 @@ final class ThinkingHabitsTests: XCTestCase {
         let ctx = EchoEngine.Context(now: t.date(2026, 9, 30, 11))
         let name = engine.reply(to: "名字叫什麼", context: ctx)
         XCTAssertNil(name.webQuery)
-        XCTAssertTrue(name.turn.text.contains("NineSun"), name.turn.text)
+        XCTAssertTrue(name.turn.text.contains("Amy"), name.turn.text)
         let price = engine.reply(to: "多少錢", context: ctx)
         XCTAssertNil(price.webQuery)
         XCTAssertTrue(price.turn.text.contains("告訴我名稱"), price.turn.text)

@@ -297,7 +297,7 @@ public enum Translate {
         guard q.range(of: about, options: .regularExpression) == nil else { return nil }
         // ③ 內容在哪一邊
         let wrap = "(?:請你|請問|請|麻煩你|麻煩|可以幫我|幫我|教我|可以|你可以|能不能|可不可以|告訴我|跟我說|欸|誒|那個|嗯|哈囉|嗨|嘿|如何|要怎麼|怎麼"
-            + "|如果要|如果|那麼|那|還有|另外|我想知道|想知道|想問|我想問|請教|(?i:ninesun)"
+            + "|如果要|如果|那麼|那|還有|另外|我想知道|想知道|想問|我想問|請教|(?i:amy)|(?i:ninesun)"
             + "|這句話|這句|這段話|這段|這個字|這個詞|這個|下面這句|以下|句子|我想要|我想|我要|翻譯一下|翻一下|翻譯|把|[，,、：:\\s])"
         let suffixReal = !suffix.trimmingCharacters(in: CharacterSet(charactersIn: "，,、：:?？!！。～~ ")).isEmpty
         var content: String
@@ -323,7 +323,7 @@ public enum Translate {
             // 「那個」後面是整句話（「那個碗很重」）時是「那個」，不是口頭禪
             let fillerThat = "那個(?![^，,]*[很是了。有在會要想])"
             let lead = "^(?:欸|誒|" + fillerThat + "|嗯|哈囉|嗨|嘿|告訴我|跟我說|翻譯一下|翻一下|可以幫我把|幫我把|請把|麻煩把|把|如何"
-                + "|可不可以告訴我|可以告訴我|我想知道|想知道|我想問|想問|請教|還有|另外|那麼|那(?=[，,\\s])|那(?![" + mw + "])|(?i:ninesun)"
+                + "|可不可以告訴我|可以告訴我|我想知道|想知道|我想問|想問|請教|還有|另外|那麼|那(?=[，,\\s])|那(?![" + mw + "])|(?i:amy)|(?i:ninesun)"
                 + "|請問(?=請問|你|妳|您|我|他|她|大家)|請問(?!.*(?:怎麼|哪|嗎|什麼|幾|多少|誰|呢)))[，,、：:\\s]*"
             for _ in 0..<3 { content = content.replacingOccurrences(of: lead, with: "", options: .regularExpression) }
             content = content.replacingOccurrences(of: "(?:要怎麼|該怎麼|怎麼|如何|這句話|這句|這個字|這個詞|[，,、：:?？\\s])+$", with: "", options: .regularExpression)

@@ -57,7 +57,7 @@ struct NotchedPanel: Shape {
     }
 }
 
-/// 漫畫網點背景 + 斜向光帶。
+/// 漫畫網點背景 + 斜向光帶（GPU 光柵快取，捲動與串流時不重複重繪數千個圓點）。
 struct HalftoneBackground: View {
     var body: some View {
         ZStack {
@@ -83,11 +83,12 @@ struct HalftoneBackground: View {
             LinearGradient(colors: [Theme.neonPink.opacity(0.16), .clear, Theme.signal.opacity(0.1)],
                            startPoint: .topTrailing, endPoint: .bottomLeading)
         }
+        .drawingGroup(opaque: true)
         .ignoresSafeArea()
     }
 }
 
-/// 黃黑警示條。
+/// 黃黑警示條（GPU 光柵快取）。
 struct HazardStripes: View {
     var height: CGFloat = 8
     var body: some View {
@@ -106,6 +107,7 @@ struct HazardStripes: View {
             }
         }
         .frame(height: height)
+        .drawingGroup(opaque: true)
     }
 }
 
@@ -124,21 +126,22 @@ struct TagLabel: View {
     }
 }
 
-/// 故障（glitch）文字：RGB 錯位 + 隨機抖動。
+/// 故障（glitch）文字：RGB 錯位 + 隨機抖動（使用 TimelineView，進背景自動暫停不耗電）。
 struct GlitchText: View {
     let text: String
     var size: CGFloat = 34
-    @State private var jitter: CGFloat = 0
 
     var body: some View {
-        ZStack {
-            Text(text).foregroundColor(Theme.neonPink).offset(x: -2 - jitter, y: 0)
-            Text(text).foregroundColor(Theme.signal).offset(x: 2 + jitter, y: 0)
-            Text(text).foregroundColor(Theme.paper)
-        }
-        .font(Theme.display(size))
-        .onReceive(Timer.publish(every: 0.12, on: .main, in: .common).autoconnect()) { _ in
-            jitter = Double.random(in: 0...1) < 0.2 ? CGFloat.random(in: -3...3) : 0
+        TimelineView(.periodic(from: .now, by: 0.16)) { ctx in
+            let tick = Int(ctx.date.timeIntervalSinceReferenceDate / 0.16)
+            let hash = (tick &* 2654435761) & 0xFF
+            let jitter: CGFloat = hash < 48 ? CGFloat((hash % 7) - 3) : 0
+            ZStack {
+                Text(text).foregroundColor(Theme.neonPink).offset(x: -2 - jitter, y: 0)
+                Text(text).foregroundColor(Theme.signal).offset(x: 2 + jitter, y: 0)
+                Text(text).foregroundColor(Theme.paper)
+            }
+            .font(Theme.display(size))
         }
     }
 }

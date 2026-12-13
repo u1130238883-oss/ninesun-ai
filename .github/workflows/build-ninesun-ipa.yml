@@ -85,49 +85,49 @@ jobs:
           test -d Payload/NineSun.app/Frameworks/llama.framework
           otool -L Payload/NineSun.app/NineSun | grep -i llama
           mkdir -p ../dist
-          zip -qry ../dist/NineSun.ipa Payload
-          git -C .. archive --format=zip --prefix=NineSun-source/ -o "$GITHUB_WORKSPACE/dist/NineSun-source.zip" HEAD -- . ':!ai/corpus/out'
+          zip -qry ../dist/Amy.ipa Payload
+          git -C .. archive --format=zip --prefix=Amy-source/ -o "$GITHUB_WORKSPACE/dist/Amy-source.zip" HEAD -- . ':!ai/corpus/out'
           ls -lh ../dist
 
       - uses: actions/upload-artifact@v4
         with:
-          name: NineSun-ipa
+          name: Amy-ipa
           path: |
-            dist/NineSun.ipa
-            dist/NineSun-source.zip
+            dist/Amy.ipa
+            dist/Amy-source.zip
 
       - name: Publish release
         if: contains(github.event.head_commit.message, '[ipa]') || github.event_name == 'workflow_dispatch'
         continue-on-error: true
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ninesun-build-${{ github.run_number }}
-          name: NineSun build ${{ github.run_number }}
+          tag_name: amy-build-${{ github.run_number }}
+          name: Amy build ${{ github.run_number }}
           target_commitish: ${{ github.sha }}
           prerelease: true
           files: |
-            dist/NineSun.ipa
-            dist/NineSun-source.zip
+            dist/Amy.ipa
+            dist/Amy-source.zip
           body: |
-            NineSun 未簽名 IPA 與完整原始碼（NineSun-source.zip）。
+            Amy 未簽名 IPA 與完整原始碼（Amy-source.zip）。
             用 Sideloadly / AltStore / TrollStore 自行簽名安裝。
 
       # 只在要出 IPA 時才發佈（commit 訊息裡有 [ipa]，或在 Actions 頁面手動執行）；平常只跑測試、確認能編譯
-      # 發佈成 release 有時會被 GitHub 擋（403）：IPA 與源碼包另外放到分支 ninesun-ipa/build-N，
-      # 手機下載：https://github.com/<repo>/raw/ninesun-ipa/build-N/NineSun.ipa
+      # 發佈成 release 有時會被 GitHub 擋（403）：IPA 與源碼包另外放到分支 amy-ipa/build-N，
+      # 手機下載：https://github.com/<repo>/raw/amy-ipa/build-N/Amy.ipa
       - name: Save IPA & Source to a branch
         if: contains(github.event.head_commit.message, '[ipa]') || github.event_name == 'workflow_dispatch'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          D="$RUNNER_TEMP/ipa" && mkdir -p "$D" && cp dist/NineSun.ipa dist/NineSun-source.zip "$D/"
-          cd "$D" && git init -q && git add . && git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -qm "NineSun build ${{ github.run_number }}"
+          D="$RUNNER_TEMP/ipa" && mkdir -p "$D" && cp dist/Amy.ipa dist/Amy-source.zip "$D/"
+          cd "$D" && git init -q && git add . && git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -qm "Amy build ${{ github.run_number }}"
           for attempt in 1 2 3; do
-            if git push -q "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}" HEAD:refs/heads/ninesun-ipa/build-${{ github.run_number }}; then
+            if git push -q "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}" HEAD:refs/heads/amy-ipa/build-${{ github.run_number }}; then
               break
             fi
             [ "$attempt" -lt 3 ] || exit 1
             sleep 5
           done
-          echo "IPA 下載：https://github.com/${GITHUB_REPOSITORY}/raw/ninesun-ipa/build-${{ github.run_number }}/NineSun.ipa"
-          echo "源碼下載：https://github.com/${GITHUB_REPOSITORY}/raw/ninesun-ipa/build-${{ github.run_number }}/NineSun-source.zip"
+          echo "IPA 下載：https://github.com/${GITHUB_REPOSITORY}/raw/amy-ipa/build-${{ github.run_number }}/Amy.ipa"
+          echo "源碼下載：https://github.com/${GITHUB_REPOSITORY}/raw/amy-ipa/build-${{ github.run_number }}/Amy-source.zip"

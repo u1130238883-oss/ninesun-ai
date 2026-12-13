@@ -7,6 +7,8 @@ final class ChatViewModel: ObservableObject {
     enum Phase { case booting, ready, failed(String) }
 
     @Published var phase: Phase = .booting
+    /// 引擎與核心模型是否已載入完成；搭配 BootView 進度條完整跑到 100% 再順暢切進聊天室
+    @Published var bootEngineReady = false
     @Published var turns: [ChatTurn] = []
     @Published var streaming: String?
     @Published var thinking = false
@@ -23,7 +25,7 @@ final class ChatViewModel: ObservableObject {
     }
     @Published var aiAuto = true { didSet { save(aiAuto, "aiAuto") } }
     @Published var aiModels = "" { didSet { save(aiModels, "aiModels") } }
-    /// 打開：日常問題、翻譯、沒把握的題目都用 AI 的 API 回答；關掉：完全不呼叫 AI 的 API，NineSun 自己（本地引擎＋自己上網查）回答
+    /// 打開：日常問題、翻譯、沒把握的題目都用 AI 的 API 回答；關掉：完全不呼叫 AI 的 API，Amy 自己（本地引擎＋自己上網查）回答
     @Published var useAPI = true { didSet { save(useAPI, "useAPI") } }
     /// 翻譯模式：輸入框上的語言按鈕亮著時，打的每一句都直接翻成這個語言
     @Published var translateOn = false { didSet { save(translateOn, "translateOn") } }
@@ -68,6 +70,8 @@ final class ChatViewModel: ObservableObject {
     /// 多語系的命盤資料（命盤畫面用）
     var i18n: I18N? { engine?.i18n }
     private let queue = DispatchQueue(label: "ninesun.inference", qos: .userInitiated)
+    /// 專屬背景序列 I/O 佇列：儲存歷史與權重絕不卡主執行緒
+    private let ioQueue = DispatchQueue(label: "ninesun.io", qos: .utility)
 
     private static let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     private static let historyURL = docs.appendingPathComponent("ninesun-history.json")
@@ -86,12 +90,12 @@ final class ChatViewModel: ObservableObject {
     /// 設定裡有開 API、也有金鑰
     var apiOn: Bool { useAPI && aiConfig.enabled }
 
-    /// NineSun 的大腦（手機上跑的大型語言模型，不用網路、不用 API）：下載好了又開著就用它思考
+    /// Amy 的大腦（手機上跑的大型語言模型，不用網路、不用 API）：下載好了又開著就用它思考
     @Published var useBrain = true { didSet { save(useBrain, "useBrain") } }
     /// 成人模式（18+）：大腦照設定的角色做成人角色扮演；預設關，要確認滿 18 歲才能打開
     @Published var adultMode = false { didSet { save(adultMode, "adultMode") } }
     @Published var roleCharacter = "" { didSet { save(roleCharacter, "roleCharacter") } }
-    /// NineSun 的個性：關掉嘴砲和髒話，用友善、有禮貌的語氣（使用者不喜歡罵人的語氣）
+    /// Amy 的個性：關掉嘴砲和髒話，用友善、有禮貌的語氣（使用者不喜歡罵人的語氣）
     let trashTalk = false
     @Published var brainTestResult = ""
     @Published var brainTesting = false
@@ -106,13 +110,13 @@ final class ChatViewModel: ObservableObject {
     private var lastStreamUpdate = Date.distantPast
     private var streamGeneration = 0
 
-    /// 節流串流文字更新（最高約每秒 15 次；背景完全不更新 UI），避免每個 token 都逼 SwiftUI 重算整個聊天畫面造成卡頓
+    /// 節流串流文字更新（最高約每秒 22 次；背景完全不更新 UI），配合 MessageBubble.equatable() 達到絲滑流暢
     private func streamUpdate(_ text: String, generation: Int) {
         guard !text.isEmpty else { return }
         streamLock.lock()
         pendingStream = text
         let shouldSchedule = !streamFlushScheduled
-        let delay = max(0, 0.065 - Date().timeIntervalSince(lastStreamUpdate))
+        let delay = max(0, 0.045 - Date().timeIntervalSince(lastStreamUpdate))
         if shouldSchedule { streamFlushScheduled = true }
         streamLock.unlock()
         guard shouldSchedule else { return }
@@ -169,14 +173,6 @@ final class ChatViewModel: ObservableObject {
         NotificationCenter.default.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main) { _ in
             LocalBrain.shared.unload()
         }
-        // 以前的版本會把上網查過的答案存在手機裡；現在每次都即時上網查，舊檔刪掉
-        try? FileManager.default.removeItem(at: Self.docs.appendingPathComponent("ninesun-webmemory.json"))
-        if let d = try? Data(contentsOf: Self.tuningURL), let st = try? JSONDecoder().decode(SelfTuning.State.self, from: d) {
-            SelfTuning.shared.state = st
-        }
-        if let d = try? Data(contentsOf: Self.notebookURL), let st = try? JSONDecoder().decode(Notebook.State.self, from: d) {
-            Notebook.shared.state = st
-        }
         if let data = try? Data(contentsOf: Self.historyURL),
            let saved = try? JSONDecoder().decode([ChatTurn].self, from: data) {
             turns = saved
@@ -187,10 +183,17 @@ final class ChatViewModel: ObservableObject {
 
     func boot() {
         guard engine == nil else { return }
-        let started = Date()
-        // 同步預載本地大腦（不卡開機畫面，提早約 1.5 秒就緒）
+        // 同步在背景預載本地大腦（開機儀式動畫播放同時已在背景暖機，進聊天室幾乎零等待）
         if let brain = brainPath { LocalBrain.shared.preload(modelPath: brain) }
         queue.async {
+            // 清理舊檔與讀取筆記／經驗都放背景執行緒，絕不拖慢啟動主執行緒
+            try? FileManager.default.removeItem(at: Self.docs.appendingPathComponent("ninesun-webmemory.json"))
+            if let d = try? Data(contentsOf: Self.tuningURL), let st = try? JSONDecoder().decode(SelfTuning.State.self, from: d) {
+                SelfTuning.shared.state = st
+            }
+            if let d = try? Data(contentsOf: Self.notebookURL), let st = try? JSONDecoder().decode(Notebook.State.self, from: d) {
+                Notebook.shared.state = st
+            }
             do {
                 let model = try EchoModel(bundle: .main)
                 let engine = EchoEngine(model: model)
@@ -214,9 +217,7 @@ final class ChatViewModel: ObservableObject {
                     engine.evolution = e
                 }
                 let c = model.config
-                // 減少開機畫面人為等待約 1.1 秒（原本固定等 1.4 秒，改為 0.3 秒）
-                let wait = max(0, 0.3 - Date().timeIntervalSince(started))
-                DispatchQueue.main.asyncAfter(deadline: .now() + wait) {
+                DispatchQueue.main.async {
                     self.engine = engine
                     self.knowledgeBases = engine.knowledge
                     self.evolution = engine.evolution
@@ -225,32 +226,39 @@ final class ChatViewModel: ObservableObject {
                     self.applyOptions()
                     if self.turns.isEmpty {
                         let hello = self.profile.birthday == nil
-                            ? T("訊號接通！我是 NineSun，底層是九型十二宮。告訴我你的生日和出生時間，例如「我是2000年1月1日早上8點出生的女生」，我就能用十二宮、八字、紫微讀懂你。",
-                                "Signal connected! I'm NineSun, built on the Nine & Twelve system. Tell me your birthday and birth time, e.g. “I was born on 2000-01-01 at 8am, I'm a woman”, and I'll read you through the twelve palaces, BaZi and Zi Wei. I speak 繁體中文, English, Español and Italiano.",
-                                "¡Señal conectada! Soy NineSun, basado en el sistema Nueve y Doce. Dime tu cumpleaños y hora de nacimiento, p. ej. «nací el 2000-01-01 a las 8, soy mujer», y te leeré con los doce palacios, BaZi y Zi Wei.",
-                                "Segnale connesso! Sono NineSun, basato sul sistema Nove e Dodici. Dimmi il tuo compleanno e l'ora di nascita, es. «sono nata il 2000-01-01 alle 8, sono una donna», e ti leggerò con i dodici palazzi, BaZi e Zi Wei.")
+                            ? T("訊號接通！我是 Amy，底層是九型十二宮。告訴我你的生日和出生時間，例如「我是2000年1月1日早上8點出生的女生」，我就能用十二宮、八字、紫微讀懂你。",
+                                "Signal connected! I'm Amy, built on the Nine & Twelve system. Tell me your birthday and birth time, e.g. “I was born on 2000-01-01 at 8am, I'm a woman”, and I'll read you through the twelve palaces, BaZi and Zi Wei. I speak 繁體中文, English, Español and Italiano.",
+                                "¡Señal conectada! Soy Amy, basada en el sistema Nueve y Doce. Dime tu cumpleaños y hora de nacimiento, p. ej. «nací el 2000-01-01 a las 8, soy mujer», y te leeré con los doce palacios, BaZi y Zi Wei.",
+                                "Segnale connesso! Sono Amy, basata sul sistema Nove e Dodici. Dimmi il tuo compleanno e l'ora di nascita, es. «sono nata il 2000-01-01 alle 8, sono una donna», e ti leggerò con i dodici palazzi, BaZi e Zi Wei.")
                             : T("訊號接通！歡迎回來。要看今天運勢、排八字紫微、算一卦，還是隨便聊聊？",
                                 "Signal connected! Welcome back. Today's fortune, BaZi, Zi Wei, a hexagram, or just a chat?",
                                 "¡Señal conectada! Bienvenido de nuevo. ¿Suerte de hoy, BaZi, Zi Wei, un hexagrama o charlar?",
                                 "Segnale connesso! Bentornato. Fortuna di oggi, BaZi, Zi Wei, un esagramma o due chiacchiere?")
                         self.finish(ChatTurn(role: .echo, text: self.rules.enforce(hello), source: .tool), notify: false)
                     }
-                    // 大腦下載好了：先讀進記憶體，第一個問題就不用等
-                    if let brain = self.brainPath { LocalBrain.shared.preload(modelPath: brain) }
-                    // 還沒有大腦：說一次怎麼讓 NineSun 變聰明
+                    // 還沒有大腦：說一次怎麼讓 Amy 變聰明
                     if ModelStore.shared.readyModel == nil, !UserDefaults.standard.bool(forKey: "ninesun.brainTipShown") {
                         UserDefaults.standard.set(true, forKey: "ninesun.brainTipShown")
                         self.turns.append(ChatTurn(role: .echo, text: T(
-                            "💡 想讓我更聰明嗎？到右上角「調頻台」→「NineSun 的大腦」按下載（大約 5 GB，建議接 Wi-Fi）。下載好之後我會在手機裡自己思考，不用網路、不用 API。",
-                            "💡 Want me smarter? Go to Tuning → NineSun's brain and tap Download (about 5 GB, Wi-Fi recommended). Then I think on your phone, offline, no API.",
-                            "💡 ¿Quieres que sea más inteligente? Ve a Ajustes → Cerebro de NineSun y toca Descargar (unos 5 GB, mejor con Wi-Fi).",
-                            "💡 Vuoi che sia più intelligente? Vai su Sintonia → Cervello di NineSun e tocca Scarica (circa 5 GB, meglio con Wi-Fi)."), source: .tool))
+                            "💡 想讓我更聰明嗎？到右上角「調頻台」→「Amy 的大腦」按下載（大約 5 GB，建議接 Wi-Fi）。下載好之後我會在手機裡自己思考，不用網路、不用 API。",
+                            "💡 Want me smarter? Go to Tuning → Amy's brain and tap Download (about 5 GB, Wi-Fi recommended). Then I think on your phone, offline, no API.",
+                            "💡 ¿Quieres que sea más inteligente? Ve a Ajustes → Cerebro de Amy y toca Descargar (unos 5 GB, mejor con Wi-Fi).",
+                            "💡 Vuoi che sia più intelligente? Vai su Sintonia → Cervello di Amy e tocca Scarica (circa 5 GB, meglio con Wi-Fi)."), source: .tool))
                     }
-                    withAnimation(.easeOut(duration: 0.35)) { self.phase = .ready }
+                    // 通知 BootView 引擎已就緒，等進度條完整跑到 100% 鎖定後再切進主畫面
+                    self.bootEngineReady = true
                 }
             } catch {
                 DispatchQueue.main.async { self.phase = .failed("\(error)") }
             }
+        }
+    }
+
+    /// BootView 進度條完整跑到 100% 且訊號鎖定完成後呼叫，順暢進入聊天室
+    func completeBootTransition() {
+        guard case .booting = phase, bootEngineReady else { return }
+        withAnimation(.easeOut(duration: 0.32)) {
+            phase = .ready
         }
     }
 
@@ -574,7 +582,7 @@ final class ChatViewModel: ObservableObject {
                              note: String = "", onFail: @escaping (String) -> Void) {
         let gen = nextStreamGeneration()
         thinking = true
-        streaming = LocalBrain.shared.isLoaded ? "🧠 想一想…" : "🧠 NineSun 的大腦醒來中…（第一次要幾秒）"
+        streaming = LocalBrain.shared.isLoaded ? "🧠 想一想…" : "🧠 Amy 的大腦醒來中…（第一次要幾秒）"
         let past = turns.dropLast().suffix(12).filter { !$0.text.isEmpty }.map { LocalBrain.Turn(fromUser: $0.role == .user, text: $0.text) }
         // 對方心情低落：不用嘴砲的個性，溫柔地安慰
         let prevUser = turns.dropLast().last(where: { $0.role == .user })?.text
@@ -616,7 +624,7 @@ final class ChatViewModel: ObservableObject {
     private func roleplay(_ text: String, _ L: Lang, brain: String) {
         let gen = nextStreamGeneration()
         thinking = true
-        streaming = LocalBrain.shared.isLoaded ? "…" : "🧠 NineSun 的大腦醒來中…（第一次要幾秒）"
+        streaming = LocalBrain.shared.isLoaded ? "…" : "🧠 Amy 的大腦醒來中…（第一次要幾秒）"
         let past = turns.dropLast().suffix(12).filter { !$0.text.isEmpty }.map { LocalBrain.Turn(fromUser: $0.role == .user, text: $0.text) }
         let system = LocalBrain.roleplaySystem(character: roleCharacter, lang: L.rawValue, swear: trashTalk)
         // 小模型聊久了會忘記角色：每一句都附上角色設定提醒它（只給模型看，對話裡不會出現）
@@ -674,7 +682,7 @@ final class ChatViewModel: ObservableObject {
         })
     }
 
-    /// 留在 NineSun 自己的系統裡的：命理、心情、規則、叫它上網查、跟它打招呼
+    /// 留在 Amy 自己的系統裡的：命理、心情、規則、叫它上網查、跟它打招呼
     static func staysLocal(_ text: String) -> Bool {
         isReading(text) || fortuneWords(text) || RuleBook.parse(text) != nil || EchoEngine.explicitSearch(text) != nil
             || Companion.isSmallTalk(text)
@@ -683,20 +691,20 @@ final class ChatViewModel: ObservableObject {
     /// 明確在問運勢的字（「今天」「如何」這種一般字不算）
     static func fortuneWords(_ text: String) -> Bool { BrainRoute.fortuneWords(text) }
 
-    /// 要 NineSun 自己的命理引擎算的（運勢、命盤、八字、紫微、九型、生日…）
+    /// 要 Amy 自己的命理引擎算的（運勢、命盤、八字、紫微、九型、生日…）
     static func isReading(_ text: String) -> Bool { BrainRoute.isReading(text) }
 
-    /// 日常問題交給 AI：用 NineSun 的個性回答、照你的九型調整說話方式（Gemini 要最新資料時會自己用 Google 搜尋）；好幾家 AI 時融合成一個答案
-    /// chart：NineSun 的九型十二宮引擎算出來的結果（AI 只能用它，不能改）
+    /// 日常問題交給 AI：用 Amy 的個性回答、照你的九型調整說話方式（Gemini 要最新資料時會自己用 Google 搜尋）；好幾家 AI 時融合成一個答案
+    /// chart：Amy 的九型十二宮引擎算出來的結果（AI 只能用它，不能改）
     private func aiChat(_ text: String, _ L: Lang, chart: String = "") {
         let cfg = aiConfig
         let past = turns.dropLast().suffix(10).compactMap { t -> AskAIs.Turn? in
             t.text.isEmpty ? nil : AskAIs.Turn(fromUser: t.role == .user, text: t.text)
         }
-        // NineSun 自己的個性；有生日時照你的九型調整說話方式
+        // Amy 自己的個性；有生日時照你的九型調整說話方式
         var persona = AskAIs.persona(type: profile.birthday.map { Destiny($0).type }, lang: L)
         if !chart.isEmpty {
-            persona += "\n\n【NineSun 用九型十二宮算出來的結果】（這是精確推算，宮位、數字、好正壞、年份一個都不能改，也不要自己另外算）\n" + chart
+            persona += "\n\n【Amy 用九型十二宮算出來的結果】（這是精確推算，宮位、數字、好正壞、年份一個都不能改，也不要自己另外算）\n" + chart
                 + "\n\n用上面的結果回答對方的問題：先講結論，再用白話說為什麼（起因 → 落在哪個領域 → 呈現出來的樣子 → 心裡的感受），最後給一個具體可做的建議。"
         }
         streaming = cfg.names.count > 1 ? "🤖 同時問 " + cfg.names.joined(separator: "、") + "，再融合成我的看法…" : "🤖 思考中…"
@@ -912,21 +920,23 @@ final class ChatViewModel: ObservableObject {
         }
     }
 
-    /// 打字機效果（then：打完之後接著做的事；在背景時直接寫完並發通知）
+    /// 打字機效果（then：打完之後接著做的事；在背景時直接寫完並發通知；約 0.4 秒俐落打完，不分配單字陣列）
     private func play(text: String, final: ChatTurn, then: (() -> Void)? = nil) {
         if UIApplication.shared.applicationState != .active {
             self.finish(final)
             then?()
             return
         }
-        let chars = LocalBrain.noKiss(text).map(String.init)
-        var i = 0
-        let step = max(1, chars.count / 60)
+        let clean = LocalBrain.noKiss(text)
+        let total = clean.count
+        let step = max(3, total / 22)
+        var idx = clean.startIndex
         func tick() {
-            guard i < chars.count else { self.finish(final); then?(); return }
-            self.streaming = (self.streaming ?? "") + chars[i..<min(chars.count, i + step)].joined()
-            i += step
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.018) { tick() }
+            guard idx < clean.endIndex else { self.finish(final); then?(); return }
+            let next = clean.index(idx, offsetBy: step, limitedBy: clean.endIndex) ?? clean.endIndex
+            self.streaming = String(clean[..<next])
+            idx = next
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { tick() }
         }
         tick()
     }
@@ -993,7 +1003,9 @@ final class ChatViewModel: ObservableObject {
     }
 
     private func saveFile<T: Encodable>(_ v: T, _ url: URL) {
-        if let data = try? JSONEncoder().encode(v) { try? data.write(to: url, options: .atomic) }
+        ioQueue.async {
+            if let data = try? JSONEncoder().encode(v) { try? data.write(to: url, options: .atomic) }
+        }
     }
 
     private func save<T: Encodable>(_ v: T, _ key: String) {

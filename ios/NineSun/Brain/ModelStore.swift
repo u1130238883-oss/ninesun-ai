@@ -225,7 +225,7 @@ final class ModelStore: NSObject, ObservableObject, URLSessionDownloadDelegate {
         DispatchQueue.main.async {
             self.active.remove(id)
             self.states[id] = ok ? .ready : .failed("下載的檔案不完整，請再下載一次")
-            if ok { self.notify("NineSun 的大腦下載好了", "\(m.name) 已經下載完成，打開 App 就能用。") }
+            if ok { self.notify("Amy 的大腦下載好了", "\(m.name) 已經下載完成，打開 App 就能用。") }
         }
     }
 
@@ -241,7 +241,7 @@ final class ModelStore: NSObject, ObservableObject, URLSessionDownloadDelegate {
                 if next < m.urls.count { self.mirror[id] = next; self.download(m) }
                 else {
                     self.states[id] = .failed("下載網址都連不上（\(http.statusCode)）")
-                    self.notify("NineSun 的大腦下載失敗", "下載網址都連不上，打開 App 再試一次。")
+                    self.notify("Amy 的大腦下載失敗", "下載網址都連不上，打開 App 再試一次。")
                 }
             }
             return
@@ -266,7 +266,7 @@ final class ModelStore: NSObject, ObservableObject, URLSessionDownloadDelegate {
                 }
             } else {
                 self.states[id] = .failed(data != nil ? "下載中斷了（\(error.localizedDescription)），按「繼續下載」接著下載" : "下載失敗：\(error.localizedDescription)")
-                self.notify("NineSun 的大腦下載中斷了", "打開 App 按「繼續下載」，會從斷掉的地方接著下載。")
+                self.notify("Amy 的大腦下載中斷了", "打開 App 按「繼續下載」，會從斷掉的地方接著下載。")
             }
         }
     }

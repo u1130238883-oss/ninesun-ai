@@ -68,7 +68,7 @@ final class BackgroundWork {
         let setup = {
             let prev = current
             current = w
-            w.taskID = UIApplication.shared.beginBackgroundTask(withName: "NineSun answer") { [weak w] in
+            w.taskID = UIApplication.shared.beginBackgroundTask(withName: "Amy answer") { [weak w] in
                 w?.endBackgroundTime()
             }
             silence.start()
@@ -124,10 +124,10 @@ final class BackgroundWork {
 
             let c = UNMutableNotificationContent()
             switch UILang.current {
-            case .en: c.title = "NineSun finished replying"
-            case .es: c.title = "NineSun terminó de responder"
-            case .it: c.title = "NineSun ha finito di rispondere"
-            case .zh: c.title = "NineSun 已完成回答"
+            case .en: c.title = "Amy finished replying"
+            case .es: c.title = "Amy terminó de responder"
+            case .it: c.title = "Amy ha finito di rispondere"
+            case .zh: c.title = "Amy 已完成回答"
             }
             let flat = text.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
                 .trimmingCharacters(in: .whitespacesAndNewlines)

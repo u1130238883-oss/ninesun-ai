@@ -5,7 +5,9 @@ on:
     paths: ['MyamaPT/**', '.github/workflows/myama-pt-build.yml']
   workflow_dispatch:
 permissions: {contents: write}
-concurrency: {group: myama-pt-build-${{ github.ref }}, cancel-in-progress: false}
+concurrency:
+  group: myama-pt-build-${{ github.ref }}
+  cancel-in-progress: false
 jobs:
   build:
     runs-on: macos-15-intel

@@ -1,0 +1,62 @@
+name: Build Myama JP IPA Fast
+on:
+  push:
+    branches: [myama-jp-20261223]
+    paths:
+      - 'myama-jp/**'
+      - '.github/workflows/myama-jp-build.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: myama-jp-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: myama-jp-20261223
+          fetch-depth: 0
+
+      - name: Show Xcode
+        run: |
+          xcodebuild -version
+          swift --version
+          xcrun --sdk iphoneos --show-sdk-version || true
+
+      - name: Check dist already
+        id: dist
+        run: |
+          if [ -f dist/MyamaJP.ipa ]; then echo "exists=1" >> $GITHUB_OUTPUT; ls -lh dist/MyamaJP.ipa; else echo "exists=0" >> $GITHUB_OUTPUT; fi
+
+      - name: Build unsigned IPA
+        if: steps.dist.outputs.exists != '1'
+        working-directory: myama-jp
+        run: |
+          set -euxo pipefail
+          chmod +x build-ipa.sh || true
+          ./build-ipa.sh
+
+      - name: Commit IPA back to branch
+        if: steps.dist.outputs.exists != '1'
+        run: |
+          set -euxo pipefail
+          ls -lh dist/MyamaJP.ipa
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add dist/MyamaJP.ipa
+          git commit -m "Build Myama JP IPA [skip ci]" || echo "nothing to commit"
+          git push origin HEAD:myama-jp-20261223
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MyamaJP-ipa
+          path: dist/MyamaJP.ipa
+          if-no-files-found: error

@@ -74,7 +74,7 @@ struct SettingsView: View {
             }
             .zPanel(Z.pink)
 
-            Text("MYAMA JP · 九型十二宮")
+            Text("MYAMA JP · エニアグラム十二宮")
                 .font(Z.mono(10))
                 .foregroundColor(Z.dim)
                 .frame(maxWidth: .infinity)

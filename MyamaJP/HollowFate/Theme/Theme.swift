@@ -81,7 +81,7 @@ extension Verdict {
     }
 
     /// 徽章上的字：中文用 好／正／壞，其他語言用 + = − 符號（空間小，不分語言）。
-    func glyph(_ lang: Lang) -> String { (lang == .zh || lang == .ja) ? rawValue : mark }
+    func glyph(_ lang: Lang) -> String { lang == .ja ? name(.ja) : (lang == .zh ? rawValue : mark) }
 
     var en: String {
         switch self {

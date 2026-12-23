@@ -192,7 +192,7 @@ struct TriggerCard: View {
                     .background(Parallelogram(slant: 4).fill(Z.orange))
                 VStack(alignment: .leading, spacing: 0) {
                     Text(title).font(Z.heavy(16)).foregroundColor(Z.text)
-                    Text(verbatim: triggers.span ?? "TRIGGER").font(Z.mono(9)).foregroundColor(Z.orange)
+                    Text(verbatim: triggers.span ?? "トリガー").font(Z.mono(9)).foregroundColor(Z.orange)
                 }
                 Spacer()
             }
@@ -225,7 +225,7 @@ struct EnneagramDetailView: View {
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 16) {
                     HStack(alignment: .top) {
-                        SkewTag(text: "ENNEAGRAM DATABASE", bg: Z.ink)
+                        SkewTag(text: "エニアグラム", bg: Z.ink)
                         Spacer()
                         CloseButton { dismiss() }
                     }

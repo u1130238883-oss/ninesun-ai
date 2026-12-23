@@ -184,7 +184,7 @@ struct RevealView: View {
                         }
                         .frame(height: 230)
                         .transition(.scale(scale: 3.2).combined(with: .opacity))
-                        SkewTag(text: "LIFE NUMBER \(d.lifeNumber)  →  " + Enneagram.label(type, lang: lang).uppercased(), bg: Z.ink, size: 12)
+                        SkewTag(text: "霊数 \(d.lifeNumber)  →  " + Enneagram.label(type, lang: lang).uppercased(), bg: Z.ink, size: 12)
                         Text(Enneagram.name(type, lang: lang))
                             .font(Z.heavy((lang == .zh || lang == .ja) ? 46 : 34))
                             .foregroundColor(Z.text)

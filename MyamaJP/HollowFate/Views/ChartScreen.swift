@@ -75,7 +75,7 @@ struct ChartScreen: View {
                 .foregroundColor(Z.ink)
                 .padding(.horizontal, 6)
                 .background(Parallelogram(slant: 3).fill(v.color))
-            if state.lang != .zh && lang != .ja && state.lang != .ja {
+            if state.lang != .zh && state.lang != .ja {
                 Text(state.t.verdict(v)).font(.system(size: 11, weight: .bold)).foregroundColor(Z.dim)
             }
         }

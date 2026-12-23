@@ -4,14 +4,14 @@ on:
     branches: [myama-jp-20261223]
     paths:
       - 'myama-jp/**'
-      - '.github/workflows/myama-jp-build.yml'
+      - '.github/workflows/myama-jp-build-fast.yml'
   workflow_dispatch:
 
 permissions:
   contents: write
 
 concurrency:
-  group: myama-jp-build-${{ github.ref }}
+  group: myama-jp-build-fast-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:

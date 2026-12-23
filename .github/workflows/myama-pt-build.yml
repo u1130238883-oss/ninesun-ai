@@ -1,0 +1,28 @@
+name: Build Myama PT IPA
+on:
+  push:
+    branches: [myama-pt-20261223]
+    paths: ['MyamaPT/**', '.github/workflows/myama-pt-build.yml']
+  workflow_dispatch:
+permissions: {contents: write}
+concurrency: {group: myama-pt-build-${{ github.ref }}, cancel-in-progress: false}
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          X=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1); [ -n "$X" ] && sudo xcode-select -s "$X"; xcodebuild -version
+          brew install xcodegen
+          cd MyamaPT
+          for f in $(find . -name '*.png.b64'); do python3 -c 'import base64,sys; open(sys.argv[2],"wb").write(base64.b64decode(open(sys.argv[1]).read()))' "$f" "${f%.b64}"; done
+          xcodegen generate
+          xcodebuild -project HollowFate.xcodeproj -scheme HollowFate -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+          test -x build/Build/Products/Release-iphoneos/HollowFate.app/HollowFate
+          cd $GITHUB_WORKSPACE; mkdir -p dist Payload; cp -R MyamaPT/build/Build/Products/Release-iphoneos/HollowFate.app Payload/; zip -qry dist/MyamaPT.ipa Payload; ls -lh dist
+      - name: Commit IPA
+        run: |
+          git config user.name "github-actions[bot]"; git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f dist/MyamaPT.ipa; git commit -m "Build Myama PT IPA [skip ci]" || exit 0; git push

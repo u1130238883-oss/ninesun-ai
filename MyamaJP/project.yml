@@ -15,6 +15,13 @@ targets:
     platform: iOS
     sources:
       - path: HollowFate
+    preBuildScripts:
+      - name: DiagTypecheck
+        script: |
+          cd "$SRCROOT"
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          find HollowFate -name '*.swift' -print0 | xargs -0 xcrun swiftc -typecheck -sdk "$SDK" -target arm64-apple-ios16.0 2>&1 | grep -E 'error:' | head -30 | while IFS= read -r l; do echo "::error::$l"; done
+          echo "::warning::diag typecheck done"
     info:
       path: HollowFate/Info.plist
       properties:

@@ -1,0 +1,36 @@
+name: Build Myama JP IPA
+on:
+  push:
+    branches: [myama-jp-20261223]
+    paths-ignore: ["dist/**"]
+  workflow_dispatch:
+permissions: {contents: write}
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Xcode and tools
+        run: |
+          X=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1); [ -n "$X" ] && sudo xcode-select -s "$X"; xcodebuild -version
+          brew install xcodegen
+          for f in $(find MyamaJP -name '*.png.b64'); do python3 -c 'import base64,sys; open(sys.argv[2],"wb").write(base64.b64decode(open(sys.argv[1]).read()))' "$f" "${f%.b64}"; done
+          mkdir -p dist
+      - name: Build Myama JP
+        working-directory: MyamaJP
+        run: |
+          xcodegen generate
+          set -o pipefail
+          xcodebuild -project HollowFate.xcodeproj -scheme HollowFate -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build 2>&1 | tee ../myamajp.log | grep -E "error:|BUILD" || true
+          test -x build/Build/Products/Release-iphoneos/HollowFate.app/HollowFate || (tail -120 ../myamajp.log; exit 1)
+          rm -rf Payload; mkdir Payload; cp -R build/Build/Products/Release-iphoneos/HollowFate.app Payload/; zip -qry ../dist/MyamaJP.ipa Payload; rm -rf Payload
+          ls -lh ../dist
+      - name: Commit IPA back to branch
+        run: |
+          git config user.name "github-actions[bot]"; git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f dist/MyamaJP.ipa
+          git commit -m "Build Myama JP IPA [skip ci]"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
+      - uses: actions/upload-artifact@v4
+        with: {name: MyamaJP-ipa, path: "dist/MyamaJP.ipa"}
